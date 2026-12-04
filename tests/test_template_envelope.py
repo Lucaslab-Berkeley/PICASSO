@@ -22,6 +22,7 @@ from picasso.core.template_envelope import (
     held_out_check,
     micrograph_pieces,
     search_template_moments,
+    write_envelope_csv,
 )
 
 # --------------------------------------------------------------------------- #
@@ -42,9 +43,28 @@ def test_spline_is_linear_flat_outside_and_monotone_when_asked():
     damped = spline.log_values(np.array([0.3, -2.0, 1.0, 0.0, 0.5, -1.0]), True)
     assert damped[0] == 0.0 and np.all(np.diff(damped) <= 0)
     assert np.allclose(spline.log_values(spline.initial_params(False)), 0.0)
-    out = spline.correction_json(lv)
-    assert out["log_values"] == pytest.approx(lv.tolist())
-    assert len(out["knot_frequency"]) == 7
+    k_curve, h_curve = spline.correction_curve(lv)
+    assert k_curve[0] == 0 and k_curve[-1] == pytest.approx(1.0)
+    np.testing.assert_allclose(np.log(h_curve), spline.log_h(lv, k_curve), atol=1e-12)
+    assert h_curve[0] == pytest.approx(1.0)  # the first knot is held at 0
+
+
+def test_correction_csv(tmp_path):
+    spline = EnvelopeSpline.uniform(5, (50.0, 3.0))
+    lv = np.array([0.0, 0.2, -0.1, 0.3, -0.4])
+    k, h = spline.correction_curve(lv, max_frequency=0.5, n_samples=51)
+    path = tmp_path / "correction.csv"
+    write_envelope_csv(path, k, h, comments={"log_values": lv.tolist()})
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[0].startswith("# log_values: [0.0, 0.2")
+    assert lines[1] == "frequency,envelope"
+    data = np.array([[float(v) for v in row.split(",")] for row in lines[2:]])
+    np.testing.assert_allclose(data[:, 0], k, atol=1e-9)
+    np.testing.assert_allclose(data[:, 1], h, rtol=1e-8)
+    with pytest.raises(ValueError):
+        write_envelope_csv(path, k[1:], h[1:])  # does not start at 0
+    with pytest.raises(ValueError):
+        write_envelope_csv(path, k, -h)
 
 
 def test_neighbourhood_grid():

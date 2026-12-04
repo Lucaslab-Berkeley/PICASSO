@@ -1,8 +1,8 @@
 """Program: fit a smooth radial correction to the template from known particles.
 
 Run after CTF refinement, on its refined particle CSVs. Writes
-``template_envelope_correction.json`` (torch-fourier-filter's EnvelopeCorrection;
-apply it to the map with ``ttsim3d-refilter``) and ``template_envelope_fit.json``.
+``template_envelope_correction.csv`` (a radial curve; apply it to the map with
+``ttsim3d-refilter --envelope-filepath``) and ``template_envelope_fit.json``.
 """
 
 import json

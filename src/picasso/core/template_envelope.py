@@ -29,10 +29,12 @@ computed once and each evaluation of h is a few tensor sums.
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -59,6 +61,14 @@ from torch_fourier_slice import extract_central_slices_rfft_3d, transform_slice_
 
 from picasso.core.core_ctf_refine_loss import _make_rfft_hermitian
 
+# The correction file: a radial curve, the format ttsim3d applies (and RIPPLE writes
+# for its template envelopes), from 0 to 1 / A (the Nyquist frequency of a 0.5 A
+# template) every 0.001 / A. The correction is flat past its last knot, so holding the
+# last value beyond 1 / A is exact.
+ENVELOPE_MAX_FREQUENCY = 1.0
+ENVELOPE_N_SAMPLES = 1001
+ENVELOPE_CSV_HEADER = "frequency,envelope"
+
 # pylint: disable=not-callable
 
 
@@ -66,8 +76,8 @@ from picasso.core.core_ctf_refine_loss import _make_rfft_hermitian
 class EnvelopeSpline:
     """The correction's shape: log h is a natural cubic spline in sqrt(|k|).
 
-    The same curve as ``torch_fourier_filter.frame_weights.EnvelopeCorrection``
-    (knots in 1/A, flat outside them), so its JSON can be applied by ttsim3d.
+    Knots in 1/A; flat outside them. :meth:`correction_curve` samples h for a
+    radial envelope file (:func:`write_envelope_csv`) that ttsim3d applies.
 
     Attributes
     ----------
@@ -122,12 +132,63 @@ class EnvelopeSpline:
         """Parameters of a flat correction (nearly flat for ``monotone``)."""
         return np.full(self.n_knots - 1, -6.0 if monotone else 0.0)
 
-    def correction_json(self, log_values: np.ndarray) -> dict[str, list[float]]:
-        """``EnvelopeCorrection`` JSON (torch-fourier-filter): knots and log values."""
-        return {
-            "knot_frequency": [float(k) for k in self.knot_frequency],
-            "log_values": [float(v) for v in log_values],
-        }
+    def correction_curve(
+        self,
+        log_values: np.ndarray,
+        max_frequency: float = ENVELOPE_MAX_FREQUENCY,
+        n_samples: int = ENVELOPE_N_SAMPLES,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The correction h sampled from 0 to `max_frequency` (1/A).
+
+        Parameters
+        ----------
+        log_values : np.ndarray
+            Log h at the knots.
+        max_frequency : float
+            Last frequency, 1/A. Default 1 (the Nyquist frequency of 0.5 A voxels).
+        n_samples : int
+            Number of frequencies from 0 to `max_frequency`.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray]
+            ``(frequency, h)``.
+        """
+        k = np.linspace(0.0, max_frequency, n_samples)
+        return k, np.exp(self.log_h(log_values, k))
+
+
+def write_envelope_csv(
+    path: str | Path,
+    frequency: np.ndarray,
+    envelope: np.ndarray,
+    comments: dict[str, Any] | None = None,
+) -> None:
+    """Write a radial envelope curve as CSV, the format ttsim3d applies.
+
+    ``#`` comment lines (one per entry of `comments`, as ``# key: json value``),
+    then the header ``frequency,envelope`` and one row per frequency: frequency in
+    1/A, increasing from 0, and the (non-negative) envelope there.
+
+    Parameters
+    ----------
+    path : str | Path
+        Output path.
+    frequency, envelope : np.ndarray
+        ``(n,)`` frequencies in 1/A and the envelope at them.
+    comments : dict[str, Any] | None
+        Provenance, written as comment lines.
+    """
+    k = np.asarray(frequency, dtype=np.float64).reshape(-1)
+    e = np.asarray(envelope, dtype=np.float64).reshape(-1)
+    if k.size < 2 or k.size != e.size or k[0] != 0 or np.any(np.diff(k) <= 0):
+        raise ValueError("frequencies must start at 0 and increase, one per value")
+    if not np.all(np.isfinite(e)) or np.any(e < 0):
+        raise ValueError("envelope values must be finite and non-negative")
+    lines = [f"# {key}: {json.dumps(value)}" for key, value in (comments or {}).items()]
+    lines.append(ENVELOPE_CSV_HEADER)
+    lines += [f"{ki:.6g},{ei:.9g}" for ki, ei in zip(k, e, strict=True)]
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 @dataclass(frozen=True)

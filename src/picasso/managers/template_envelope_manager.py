@@ -37,9 +37,10 @@ class TemplateEnvelopeManager(BaseModelPICASSO):
 
     Outputs (``output_config.output_directory``):
 
-    * ``template_envelope_correction.json``: the correction in torch-fourier-filter's
-      ``EnvelopeCorrection`` format (knot frequencies in 1/A and log values), relative
-      to the template used here; ``ttsim3d-refilter`` applies it to the map;
+    * ``template_envelope_correction.csv``: the correction h(k) relative to the
+      template used here, as a radial curve (``frequency,envelope`` rows, frequency in
+      1/A; the knots and log values are in its ``#`` comments).
+      ``ttsim3d-refilter --envelope-filepath`` applies it to the map;
     * ``template_envelope_fit.json``: the fit's diagnostics (the changes of z and of
       the threshold, the held-out check, the correction per bin).
 
@@ -86,6 +87,7 @@ class TemplateEnvelopeManager(BaseModelPICASSO):
             micrograph_filters,
             micrograph_pieces,
             search_template_moments,
+            write_envelope_csv,
         )
 
         cfg = self.template_envelope_config
@@ -203,10 +205,19 @@ class TemplateEnvelopeManager(BaseModelPICASSO):
             diagnostics["held_out"] = held_out_check(
                 pieces, spline, fit_threshold, cfg.monotone, cfg.max_evaluations
             )
-        with open(
-            Path(out_dir) / "template_envelope_correction.json", "w", encoding="utf-8"
-        ) as f:
-            json.dump(spline.correction_json(fit.log_values), f, indent=1)
+        frequency, correction = spline.correction_curve(fit.log_values)
+        write_envelope_csv(
+            Path(out_dir) / "template_envelope_correction.csv",
+            frequency,
+            correction,
+            comments={
+                "program": "PICASSO template_envelope",
+                "template": str(self.input_config.template_path),
+                "knot_frequency": spline.knot_frequency.tolist(),
+                "log_values": fit.log_values.tolist(),
+                "net_percent": diagnostics["net_percent"],
+            },
+        )
         with open(
             Path(out_dir) / "template_envelope_fit.json", "w", encoding="utf-8"
         ) as f:
