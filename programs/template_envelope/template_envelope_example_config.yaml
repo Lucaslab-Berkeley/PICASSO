@@ -1,0 +1,50 @@
+# Fit a smooth radial correction to the template (a natural cubic spline of log h in
+# sqrt(|k|), flat outside its knots) from known particles, scored as a search scores
+# them: each particle's best z over a neighbourhood of poses like the search's, with
+# the search's analytic null, against the search's analytic 1-false-positive
+# threshold. Run it after CTF refinement, on the refined CSVs, with the same filters.
+
+input_config:
+  template_path: "/path/to/template.mrc"     # the template the search will use
+  template_box_size: [512, 512]
+  results_directory: "/path/to/ctf_refinement_output"
+  results_pattern: "*_ctf-refine.csv"         # one particle CSV per micrograph
+  batch_size: 32
+
+output_config:
+  output_directory: "/path/to/template_envelope_output"
+  allow_file_overwrite: true
+
+computational_config:
+  gpu_ids: 0                                  # the first device is used
+
+preprocessing_filters:
+  whitening_filter:
+    enabled: true
+
+apply_global_filtering: true
+
+template_envelope_config:
+  n_knots: 7
+  resolution_range: [100.0, 2.0]              # A, first and last knot
+  monotone: false                             # true: damping only
+  # neighbourhood scored around each particle (about the search's grid)
+  angle_step: 2.0                             # degrees
+  angle_points: 3
+  defocus_step: 200.0                         # A
+  defocus_points: 3
+  shift_step: 1.0                             # pixels
+  shift_points: 3
+  random_offset: true
+  # the search the correction is for (its null and threshold)
+  search_defocus_min: -1200.0
+  search_defocus_max: 1200.0
+  search_defocus_step: 200.0
+  search_psi_step: 1.5
+  search_theta_step: 2.5
+  threshold: true
+  n_threshold_micrographs: 1
+  threshold_false_positives: 1.0
+  held_out: true
+  refined_params_path: null                   # CTF refinement's refined_ctf_params.pkl
+  seed: 0

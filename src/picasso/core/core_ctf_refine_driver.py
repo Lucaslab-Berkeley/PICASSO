@@ -29,7 +29,13 @@ from typing import Any, TypeVar
 
 import torch
 from leopard_em.pydantic_models.config import PreprocessingFilters
-from leopard_em.utils.image_processing import volume_to_rfft_fourier_slice
+
+try:
+    from leopard_em.utils.fourier_slice import volume_to_rfft_fourier_slice
+except ImportError:  # Leopard-EM before utils.fourier_slice
+    from leopard_em.utils.image_processing import (  # type: ignore[attr-defined,no-redef]
+        volume_to_rfft_fourier_slice,
+    )
 
 from picasso.core.core_ctf_refine_cache import MicrographInputCache, resolve_budgets
 from picasso.core.core_ctf_refine_loss import (

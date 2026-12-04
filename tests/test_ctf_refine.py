@@ -300,7 +300,10 @@ def _band_limited_volume(size: int, seed: int = 0) -> torch.Tensor:
 def _synthetic_backend_kwargs(
     size: int, num_particles: int, device: torch.device, seed: int = 0
 ) -> dict[str, Any]:
-    from leopard_em.utils.image_processing import volume_to_rfft_fourier_slice
+    try:
+        from leopard_em.utils.fourier_slice import volume_to_rfft_fourier_slice
+    except ImportError:  # Leopard-EM before utils.fourier_slice
+        from leopard_em.utils.image_processing import volume_to_rfft_fourier_slice
 
     gen = torch.Generator().manual_seed(seed)
     images = torch.randn(num_particles, size, size, generator=gen)

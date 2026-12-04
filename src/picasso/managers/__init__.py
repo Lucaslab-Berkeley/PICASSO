@@ -5,10 +5,12 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .ctf_estimate_manager import CTFEstimateManager
     from .ctf_refine_manager import CTFRefineManager
+    from .template_envelope_manager import TemplateEnvelopeManager
 
 __all__ = [
     "CTFEstimateManager",
     "CTFRefineManager",
+    "TemplateEnvelopeManager",
 ]
 
 
@@ -27,4 +29,8 @@ def __getattr__(name: str) -> Any:
         from .ctf_refine_manager import CTFRefineManager
 
         return CTFRefineManager
+    if name == "TemplateEnvelopeManager":
+        from .template_envelope_manager import TemplateEnvelopeManager
+
+        return TemplateEnvelopeManager
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
