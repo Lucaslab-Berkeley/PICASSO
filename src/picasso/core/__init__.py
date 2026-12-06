@@ -6,12 +6,14 @@ if TYPE_CHECKING:
     from .core_ctf_estimate import CtfEstimateCoreResult, core_estimate_ctf
     from .core_ctf_refine import core_refine_ctf
     from .core_ctf_refine_lbfgs import core_refine_ctf as core_refine_ctf_lbfgs
+    from .core_signal_subtract import core_subtract_particles
 
 __all__ = [
     "CtfEstimateCoreResult",
     "core_estimate_ctf",
     "core_refine_ctf",
     "core_refine_ctf_lbfgs",
+    "core_subtract_particles",
 ]
 
 
@@ -37,4 +39,8 @@ def __getattr__(name: str) -> Any:
         from .core_ctf_refine_lbfgs import core_refine_ctf as core_refine_ctf_lbfgs
 
         return core_refine_ctf_lbfgs
+    if name == "core_subtract_particles":
+        from .core_signal_subtract import core_subtract_particles
+
+        return core_subtract_particles
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
