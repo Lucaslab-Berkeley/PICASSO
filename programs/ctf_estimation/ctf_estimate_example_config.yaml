@@ -42,6 +42,13 @@ fitting_config:
   defocus_range_microns: [0.0, 5.0]
   patch_sidelength: 512
   optimize_astigmatism: true
+  # Astigmatism (defocus_u - defocus_v, A): grid search on the patch-mean
+  # spectrum, then the 2D fit starts there with these Adam steps.
+  astigmatism_search: true
+  astigmatism_search_max_angstroms: 5000.0
+  astigmatism_search_step_angstroms: 50.0
+  astigmatism_lr_angstroms: 20.0
+  astigmatism_angle_lr: 0.01
   defocus_model: "grid"
   optimize_phase_shift: false
   optimize_envelope_1d: false
