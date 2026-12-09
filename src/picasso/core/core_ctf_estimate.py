@@ -76,6 +76,9 @@ def _scalar(value: Any) -> float:
     return float(value)
 
 
+# the fits need autograd, which importing Leopard-EM's match-template backend turns off
+# for the whole process (torch.set_grad_enabled(False) at import)
+@torch.enable_grad()
 def core_estimate_ctf(
     image: torch.Tensor,
     optical_params: OpticalParams,
@@ -161,11 +164,14 @@ def core_estimate_ctf(
         early_stopper=fitting_params.build_early_stopper(),
     )
 
-    image_shape_2d = (
-        (h, w)
-        if use_whole_image
-        else (image_sidelength_for_1d, image_sidelength_for_1d)
-    )
+    # torch-ctf-estimation 0.7 returns the patches' real-space (ph, pw); earlier
+    # versions returned one sidelength
+    if use_whole_image:
+        image_shape_2d = (h, w)
+    elif isinstance(image_sidelength_for_1d, tuple):
+        image_shape_2d = image_sidelength_for_1d
+    else:
+        image_shape_2d = (image_sidelength_for_1d, image_sidelength_for_1d)
     patch_ps_raw = patch_ps
     background_2d_power = estimate_background_2d(
         power_spectrum=mean_ps,
