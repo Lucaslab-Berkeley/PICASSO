@@ -44,6 +44,7 @@ from torch_ctf_estimation.utils.patches import (
     normalised_patch_positions,
 )
 from torch_ctf_estimation.utils.prepare_image import prepare_image_for_ctf
+from torch_ctf_estimation.utils.rfft_shape import as_image_shape
 from torch_ctf_estimation.utils.tilt_corrected_ps import tilt_corrected_mean_ps_2d
 
 from picasso.config.ctf_estimate_fitting_config import CtfEstimateFittingConfig
@@ -162,9 +163,7 @@ def core_estimate_ctf(
     )
 
     image_shape_2d = (
-        (h, w)
-        if use_whole_image
-        else (image_sidelength_for_1d, image_sidelength_for_1d)
+        (h, w) if use_whole_image else as_image_shape(image_sidelength_for_1d)
     )
     patch_ps_raw = patch_ps
     background_2d_power = estimate_background_2d(
@@ -473,7 +472,7 @@ def _run_defocus_2d(
     laser_params: LaserParams | None,
     new_spacing: float,
     image_hw: tuple[int, int],
-    image_sidelength_for_1d: int,
+    image_sidelength_for_1d: int | tuple[int, int],
     use_1d_spatial: bool,
     bg_mean: Any,
     defocus_bounds: tuple[float, float],
