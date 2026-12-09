@@ -7,6 +7,7 @@ from .ctf_estimate_output_config import CtfEstimateOutputConfig
 from .ctf_refine_config import CtfRefineConfig
 from .input_config import InputConfig
 from .output_config import OutputConfig
+from .template_envelope_config import TemplateEnvelopeConfig
 
 __all__ = [
     "ComputationalConfig",
@@ -16,4 +17,5 @@ __all__ = [
     "CtfRefineConfig",
     "InputConfig",
     "OutputConfig",
+    "TemplateEnvelopeConfig",
 ]
