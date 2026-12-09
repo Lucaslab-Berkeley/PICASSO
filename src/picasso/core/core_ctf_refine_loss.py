@@ -9,7 +9,7 @@ position-dependent (quadratic) phase shifts.
 
 The math follows Leopard-EM's ``do_batched_orientation_cross_correlate``:
 extract the Fourier slice, apply the anisotropic magnification, zero the DC
-term, flip contrast, apply projective filter x CTF, inverse transform, normalize
+term, apply projective filter x CTF, inverse transform, normalize
 the projection, cross-correlate with the particle image and convert to a
 z-score with the per-pixel correlation mean and standard deviation from the
 template-matching search.
@@ -24,7 +24,10 @@ from leopard_em.utils.ctf_utils import (
     calculate_ctf_filter_stack_full_args,
     move_ctf_kwargs_tensors_to_device,
 )
-from torch_fourier_slice import extract_central_slices_rfft_3d, transform_slice_2d
+from leopard_em.utils.fourier_slice import (
+    extract_template_fourier_slices,
+    projection_shape_from_filters,
+)
 
 _CACHE_KEY = "_picasso_loss_cache"
 
@@ -133,8 +136,9 @@ def prepare_static_inputs(
         num_particles = particle_dft.shape[0]
         img_h = particle_dft.shape[-2]
         img_w = 2 * (particle_dft.shape[-1] - 1)
-        tmpl_h = template_dft.shape[-2]
-        tmpl_w = 2 * (template_dft.shape[-1] - 1)
+        # the template size is the filters' (the DFT may be zero-padded by Leopard-EM's
+        # template_pad_factor)
+        tmpl_h, tmpl_w = projection_shape_from_filters(kwargs["projective_filters"])
 
         euler_offsets = kwargs["euler_angle_offsets"].to(device)
         if euler_offsets.shape[0] != 1:
@@ -366,20 +370,15 @@ def compute_particle_z_scores(
             **chunk_ctf_kwargs,
         )[0]  # (count, h, w // 2 + 1)
 
-        fourier_slice = extract_central_slices_rfft_3d(
-            volume_rfft=cache["template_dft"],
-            rotation_matrices=cache["rotation"][start:stop],
+        # Leopard-EM's slices (torch-fourier-slice 0.7, magnification in the kernels,
+        # cropped if the template DFT is padded); no contrast flip with torch-ctf 0.7
+        fourier_slice = extract_template_fourier_slices(
+            cache["template_dft"],
+            cache["rotation"][start:stop],
+            projection_shape=(tmpl_h, tmpl_w),
+            mag_matrix=mag_matrix,
         )
-        if mag_matrix is not None:
-            fourier_slice = transform_slice_2d(
-                projection_image_dfts=fourier_slice,
-                rfft_shape=(tmpl_h, tmpl_w // 2 + 1),
-                stack_shape=(count,),
-                transform_matrix=mag_matrix,
-            )
-        fourier_slice = (
-            -torch.fft.ifftshift(fourier_slice, dim=(-2,)) * cache["dc_mask"]
-        )
+        fourier_slice = torch.fft.ifftshift(fourier_slice, dim=(-2,)) * cache["dc_mask"]
         chunk_filter = (
             projective_filters if shared_filter else projective_filters[start:stop]
         )

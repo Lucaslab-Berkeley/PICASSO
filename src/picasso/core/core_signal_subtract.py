@@ -35,8 +35,10 @@ import pandas as pd
 import roma
 import torch
 from leopard_em.utils.ctf_utils import calculate_ctf_filter_stack_full_args
-from leopard_em.utils.image_processing import volume_to_rfft_fourier_slice
-from torch_fourier_slice import extract_central_slices_rfft_3d, transform_slice_2d
+from leopard_em.utils.fourier_slice import (
+    extract_template_fourier_slices,
+    volume_to_rfft_fourier_slice,
+)
 
 if TYPE_CHECKING:
     from leopard_em.pydantic_models.config import PreprocessingFilters
@@ -394,7 +396,6 @@ def render_particle_models(
     out = []
     for start in range(0, len(rotations), batch_size):
         stop = min(start + batch_size, len(rotations))
-        count = stop - start
         ctf = calculate_ctf_filter_stack_full_args(
             defocus_u=defocus_u[start:stop].to(device),
             defocus_v=defocus_v[start:stop].to(device),
@@ -403,17 +404,13 @@ def render_particle_models(
             pixel_size_offsets=zero,
             **ctf_kwargs,
         )[0]  # (count, h, w // 2 + 1)
-        fourier_slice = extract_central_slices_rfft_3d(
-            volume_rfft=template_dft, rotation_matrices=rotations[start:stop]
+        fourier_slice = extract_template_fourier_slices(
+            template_dft,
+            rotations[start:stop],
+            projection_shape=(h, w),
+            mag_matrix=mag_matrix,
         )
-        if mag_matrix is not None:
-            fourier_slice = transform_slice_2d(
-                projection_image_dfts=fourier_slice,
-                rfft_shape=(h, w // 2 + 1),
-                stack_shape=(count,),
-                transform_matrix=mag_matrix,
-            )
-        fourier_slice = -torch.fft.ifftshift(fourier_slice, dim=(-2,)) * dc_mask
+        fourier_slice = torch.fft.ifftshift(fourier_slice, dim=(-2,)) * dc_mask
         spectrum = _make_rfft_hermitian(fourier_slice * ctf, w)
         projection = torch.fft.irfftn(spectrum, s=(h, w), dim=(-2, -1))
         out.append(torch.fft.ifftshift(projection, dim=(-2, -1)))
@@ -695,7 +692,9 @@ def core_subtract_particles(
 
     inner, outer = footprint_radii or (0.375 * min(box_shape), 0.46 * min(box_shape))
     disc = soft_disc(box_shape, inner, outer, device)
-    template_dft = volume_to_rfft_fourier_slice(template.to(device, torch.float32))
+    template_dft = volume_to_rfft_fourier_slice(
+        template.to(device, torch.float32), pad_factor=1.0
+    )
     defocus_u, defocus_v = particle_absolute_defocus(kept)
     angle = torch.tensor(
         kept["astigmatism_angle"].to_numpy(dtype=float), dtype=torch.float32

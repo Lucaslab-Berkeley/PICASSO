@@ -828,7 +828,10 @@ def run_ctf_refinement(
         _initialize_cuda_libraries(device_list)
         templates = [template.to(device) for device in device_list]
         with torch.no_grad():
-            template_dfts = [volume_to_rfft_fourier_slice(t) for t in templates]
+            # unpadded, as before Leopard-EM's template_pad_factor (default 2)
+            template_dfts = [
+                volume_to_rfft_fourier_slice(t, pad_factor=1.0) for t in templates
+            ]
         device_budgets, host_budget = resolve_budgets(
             device_list, opts.setup_cache_gpu_gb, opts.setup_cache_host_gb
         )

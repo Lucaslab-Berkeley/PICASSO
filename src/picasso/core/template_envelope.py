@@ -55,9 +55,12 @@ from leopard_em.utils.ctf_utils import (
     calculate_ctf_filter_stack_full_args,
     move_ctf_kwargs_tensors_to_device,
 )
+from leopard_em.utils.fourier_slice import (
+    extract_template_fourier_slices,
+    projection_shape_from_filters,
+)
 from scipy.interpolate import CubicSpline  # type: ignore[import-untyped]
 from scipy.optimize import minimize  # type: ignore[import-untyped]
-from torch_fourier_slice import extract_central_slices_rfft_3d, transform_slice_2d
 
 from picasso.core.core_ctf_refine_loss import _make_rfft_hermitian
 
@@ -478,7 +481,9 @@ def micrograph_pieces(
     particles = kwargs["particle_stack_dft"].to(device)
     n = particles.shape[0]
     box = (int(particles.shape[-2]), 2 * (int(particles.shape[-1]) - 1))
-    tmpl = (int(template_dft.shape[-2]), 2 * (int(template_dft.shape[-1]) - 1))
+    # the template size is the filters' (the DFT may be zero-padded by Leopard-EM's
+    # template_pad_factor)
+    tmpl = projection_shape_from_filters(kwargs["projective_filters"])
     boxes = torch.fft.irfftn(particles, s=box, dim=(-2, -1)).double()
     window = moments.window(box).to(device)
     local = local_bin_power(torch.fft.rfftn(boxes * window, dim=(-2, -1)), box, bins)
@@ -499,17 +504,10 @@ def micrograph_pieces(
         rotvec, defocus, shifts = neighbourhood.sample(rng)
         offset = roma.rotvec_to_rotmat(torch.as_tensor(rotvec, dtype=torch.float32))
         rot = offset.to(device) @ rotation[i]  # composed as Leopard-EM composes offsets
-        slices = extract_central_slices_rfft_3d(
-            volume_rfft=template_dft, rotation_matrices=rot
+        slices = extract_template_fourier_slices(
+            template_dft, rot, projection_shape=(tmpl[0], tmpl[1]), mag_matrix=mag
         )
-        if mag is not None:
-            slices = transform_slice_2d(
-                projection_image_dfts=slices,
-                rfft_shape=(tmpl[0], tmpl[1] // 2 + 1),
-                stack_shape=(rot.shape[0],),
-                transform_matrix=mag,
-            )
-        slices = -torch.fft.ifftshift(slices, dim=(-2,)) * dc_mask
+        slices = torch.fft.ifftshift(slices, dim=(-2,)) * dc_mask
         d = torch.as_tensor(defocus, dtype=torch.float32, device=device)
         ctf = _ctf_stack(kwargs, du[i] + d, dv[i] + d, angle[i].expand(len(d)), device)
         filt = filters[0] if filters.shape[0] == 1 else filters[i]

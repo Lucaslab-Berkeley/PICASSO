@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 import torch
 from leopard_em.pydantic_models.config import PreprocessingFilters
-from leopard_em.utils.image_processing import volume_to_rfft_fourier_slice
+from leopard_em.utils.fourier_slice import volume_to_rfft_fourier_slice
 
 from picasso.config import SignalSubtractConfig
 from picasso.core.core_signal_subtract import (
@@ -73,7 +73,7 @@ def _table(
 def _render(table: pd.DataFrame, template: torch.Tensor) -> torch.Tensor:
     u, v = particle_absolute_defocus(table)
     return render_particle_models(
-        volume_to_rfft_fourier_slice(template),
+        volume_to_rfft_fourier_slice(template, pad_factor=1.0),
         particle_euler_angles(table),
         u,
         v,

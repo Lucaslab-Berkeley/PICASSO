@@ -233,7 +233,10 @@ def test_centre_pose_pieces_reproduce_the_refinement_correlation():
     kwargs = _backend_kwargs(4)
     device = torch.device("cpu")
     bins = RadialBins.uniform_sqrt(16)
-    rings = random_slice_rings(kwargs["template_dft"], 64)
+    # the DFT is zero-padded (Leopard-EM's template_pad_factor), the template is SIZE
+    rings = random_slice_rings(
+        kwargs["template_dft"], 64, projection_shape=(SIZE, SIZE)
+    )
     moments = search_template_moments(kwargs, rings, bins, np.zeros(3), device)
     exact = PoseNeighbourhood(
         angle_points=1, defocus_points=1, shift_points=1, random_offset=False
