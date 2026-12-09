@@ -89,11 +89,13 @@ dev = [
 [tool.uv.sources]
 PICASSO = { workspace = true }
 leopard-em = { path = "/home/jdickerson/git/LucasLab/Leopard-EM", editable = true }
-torch-ctf = { path = "/home/jdickerson/git/teamtomo/torch-ctf", editable = true }
-torch-ctf-estimation = { path = "/home/jdickerson/git/teamtomo/torch-ctf-estimation", editable = true }
-# torch-grid-utils and torch-fourier-slice come from PyPI: their standalone
-# repositories are archived (development moved to the teamtomo monorepo) and the
-# local checkouts (v0.1.2, v0.4.0) are older than Leopard-EM requires (>=0.5.2).
+# The teamtomo packages come from the teamtomo monorepo; their standalone
+# repositories are archived. A path inside the monorepo's uv workspace also takes
+# the workspace's own versions of the teamtomo packages they depend on.
+torch-ctf = { path = "/home/jdickerson/git/teamtomo/teamtomo_main/teamtomo/packages/primitives/torch-ctf", editable = true }
+torch-ctf-estimation = { path = "/home/jdickerson/git/teamtomo/teamtomo_main/teamtomo/packages/algorithms/torch-ctf-estimation", editable = true }
+torch-grid-utils = { path = "/home/jdickerson/git/teamtomo/teamtomo_main/teamtomo/packages/primitives/torch-grid-utils", editable = true }
+torch-fourier-slice = { path = "/home/jdickerson/git/teamtomo/teamtomo_main/teamtomo/packages/primitives/torch-fourier-slice", editable = true }
 
 # https://docs.astral.sh/ruff
 [tool.ruff]
