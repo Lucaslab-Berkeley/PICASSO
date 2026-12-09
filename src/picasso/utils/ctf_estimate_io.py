@@ -61,6 +61,8 @@ METRICS_CSV_FIELDS = [
     "defocus_2d_mean_A",
     "astig_2d_A",
     "astig_2d_angle_deg",
+    "astig_search_A",
+    "astig_search_angle_deg",
     "defocus_tilt_epa_A",
     "defocus_joint_A",
     "cc_tilt_epa",

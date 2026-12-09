@@ -11,7 +11,6 @@ import torch
 import tqdm
 from pydantic import ConfigDict
 from torch_ctf_estimation.models import (
-    CTFFittingParams,
     LaserParams,
     OpticalParams,
     ThicknessParams,
@@ -19,6 +18,7 @@ from torch_ctf_estimation.models import (
 
 from picasso.config import (
     ComputationalConfig,
+    CtfEstimateFittingConfig,
     CtfEstimateInputConfig,
     CtfEstimateOutputConfig,
 )
@@ -64,7 +64,7 @@ class CTFEstimateManager(BaseModelPICASSO):
     output_config: CtfEstimateOutputConfig
     computational_config: ComputationalConfig
     optical_config: OpticalParams
-    fitting_config: CTFFittingParams
+    fitting_config: CtfEstimateFittingConfig
     laser_config: LaserParams | None = None
     thickness_config: ThicknessParams | None = None
 
