@@ -8,6 +8,7 @@ from .ctf_refine_config import CtfRefineConfig
 from .input_config import InputConfig
 from .output_config import OutputConfig
 from .template_envelope_config import TemplateEnvelopeConfig
+from .signal_subtract_config import SignalSubtractConfig
 
 __all__ = [
     "ComputationalConfig",
@@ -18,4 +19,5 @@ __all__ = [
     "InputConfig",
     "OutputConfig",
     "TemplateEnvelopeConfig",
+    "SignalSubtractConfig",
 ]
