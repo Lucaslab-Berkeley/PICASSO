@@ -3,7 +3,8 @@
 The particle model is the one CTF refinement scores (Leopard-EM's
 ``do_batched_orientation_cross_correlate``): the template's central Fourier slice
 at the particle's refined pose, transformed by the anisotropic magnification
-matrix, contrast-flipped with the DC term zeroed, times the CTF (absolute
+matrix, with the DC term zeroed (no contrast flip: torch-ctf 0.7's CTF is dark at
+underfocus, like the micrograph), times the CTF (absolute
 defocus, astigmatism, Zernike aberrations, the magnification matrix and the
 B-factor envelope), inverse transformed. The projective (whitening) filter is
 left out, so a model is in image units up to one amplitude.
