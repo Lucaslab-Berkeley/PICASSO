@@ -19,6 +19,10 @@ from torch_ctf_estimation.estimate_ctf_2d import (
 from torch_ctf_estimation.estimate_ctf_2d.estimate_background_2d import (
     estimate_background_2d,
 )
+from torch_ctf_estimation.estimate_ctf_2d.search_astigmatism_2d import (
+    search_astigmatism_2d,
+    start_astigmatism_um,
+)
 from torch_ctf_estimation.models import (
     CTFFittingParams,
     Defocus1DResults,
@@ -46,13 +50,6 @@ from torch_ctf_estimation.utils.patches import (
 from torch_ctf_estimation.utils.prepare_image import prepare_image_for_ctf
 from torch_ctf_estimation.utils.rfft_shape import as_image_shape
 from torch_ctf_estimation.utils.tilt_corrected_ps import tilt_corrected_mean_ps_2d
-
-from picasso.config.ctf_estimate_fitting_config import CtfEstimateFittingConfig
-from picasso.core.core_ctf_estimate_astigmatism import (
-    defocus_uv_from_astigmatism,
-    search_astigmatism_2d,
-    start_astigmatism_um,
-)
 
 # defocus_u - defocus_v in Angstroms per torch-ctf astigmatism in microns.
 _ASTIG_UM_TO_UV_A = 2.0e4
@@ -92,11 +89,9 @@ def core_estimate_ctf(
     tilt-corrected equiphase spectrum using the 2D mean defocus, then optional
     refine (``"thickness"`` = thickness only, ``"1d"`` / ``"2d"`` = joint).
 
-    A plain ``CTFFittingParams`` gets ``CtfEstimateFittingConfig``'s defaults
-    for the astigmatism search.
+    The 2D fits start from torch-ctf-estimation's astigmatism search
+    (``fitting_params.astigmatism_search``) with its small steps.
     """
-    if not isinstance(fitting_params, CtfEstimateFittingConfig):
-        fitting_params = CtfEstimateFittingConfig(**fitting_params.model_dump())
     image, new_spacing = prepare_image_for_ctf(
         image,
         pixel_spacing_angstroms=optical_params.pixel_spacing_angstroms,
@@ -215,6 +210,7 @@ def core_estimate_ctf(
             laser_params=laser_params,
             axis_mask=axis_mask,
             use_amplitude=fitting_params.use_amplitude_2d,
+            image_shape=image_shape_2d,
         )
         astig_start = (astig_um, astig_angle_deg)
         astig_lrs = {
@@ -246,7 +242,6 @@ def core_estimate_ctf(
         astig_start=astig_start,
         astig_lrs=astig_lrs,
     )
-    result2d = defocus_uv_from_astigmatism(result2d)
 
     thickness1d: Thickness1DResults | None = None
     thickness_joint: Thickness1DResults | Thickness2DResults | None = None
@@ -382,7 +377,6 @@ def core_estimate_ctf(
                 axis_mask=axis_mask,
                 early_stopper=thickness_params.build_early_stopper(),
             )
-            result2d = defocus_uv_from_astigmatism(result2d)
             if result2d.defocus_u is not None and result2d.defocus_v is not None:
                 df_joint_um = float(result2d.defocus_u + result2d.defocus_v) / 2.0
 
@@ -423,44 +417,18 @@ def _angle_m90_p90(angle_deg: float) -> float:
 
 def _estimate_defocus_2d_at_1x1(
     *,
-    patch_power_spectra: torch.Tensor,
-    defocus_grid_resolution: tuple[int, int, int],
     astig_start: tuple[float, float] | None,
     astig_lrs: dict[str, float],
     **kwargs: Any,
 ) -> Defocus2DResults:
-    """``estimate_defocus_2d_at_1x1`` with an astigmatism start and steps.
-
-    torch-ctf-estimation's version always starts the astigmatism at 0 (i.e.
-    0.05 um) with its default steps. With ``astig_start`` this averages the
-    patch spectra the same way and calls the grid fit directly.
-    """
-    if astig_start is None:
-        return estimate_defocus_2d_at_1x1(
-            patch_power_spectra=patch_power_spectra,
-            defocus_grid_resolution=defocus_grid_resolution,
-            **kwargs,
+    """``estimate_defocus_2d_at_1x1`` started from the astigmatism search, if any."""
+    if astig_start is not None:
+        kwargs.update(
+            initial_astigmatism=start_astigmatism_um(astig_start[0]),
+            initial_astigmatism_angle=astig_start[1],
+            **astig_lrs,
         )
-    t = patch_power_spectra.shape[0]
-    device = patch_power_spectra.device
-    dtype = patch_power_spectra.dtype
-    patch_ps_1x1 = patch_power_spectra.mean(dim=(1, 2), keepdim=True)
-    if t == 1:
-        t_vals = torch.tensor([0.5], device=device, dtype=dtype)
-    else:
-        t_vals = torch.linspace(0, 1, t, device=device, dtype=dtype)
-    positions_1x1 = torch.full((t, 1, 1, 3), 0.5, device=device, dtype=dtype)
-    positions_1x1[:, 0, 0, 0] = t_vals
-    return estimate_ctf_2d(
-        patch_power_spectra=patch_ps_1x1,
-        normalised_patch_positions=positions_1x1,
-        defocus_grid_resolution=(defocus_grid_resolution[0], 1, 1),
-        defocus_model="grid",
-        initial_astigmatism=start_astigmatism_um(astig_start[0]),
-        initial_astigmatism_angle=astig_start[1],
-        **astig_lrs,
-        **kwargs,
-    )
+    return estimate_defocus_2d_at_1x1(**kwargs)
 
 
 def _run_defocus_2d(
@@ -534,6 +502,9 @@ def _run_defocus_2d(
             image_sidelength=image_sidelength_for_1d,
             frequency_fit_range_angstroms=fitting_params.frequency_fit_range_angstroms,
             defocus_range_microns=defocus_bounds,
+            defocus_search_window_microns=(
+                fitting_params.spatial_1d_defocus_window_microns
+            ),
             phase_shift_range_degrees=phase_bounds,
             voltage_kev=optical_params.voltage_kev,
             spherical_aberration_mm=optical_params.spherical_aberration_mm,
@@ -553,7 +524,7 @@ def _run_defocus_2d(
         )
         if result2d.defocus_model_type == "linear":
             axis_deg, tilt_deg = linear_tilt_axis_and_magnitude_deg(
-                result2d, new_spacing, min(h, w)
+                result2d, new_spacing, (h, w)
             )
             result2d = result2d.model_copy(
                 update={
@@ -660,7 +631,7 @@ def _run_defocus_2d(
     )
     if result2d.defocus_model_type == "linear":
         axis_deg, tilt_deg = linear_tilt_axis_and_magnitude_deg(
-            result2d, new_spacing, min(h, w)
+            result2d, new_spacing, (h, w)
         )
         result2d = result2d.model_copy(
             update={
