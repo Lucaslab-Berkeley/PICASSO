@@ -18,6 +18,11 @@ Copy `ctf_estimate_example_config.yaml` and point it at your micrographs.
 1. **1D defocus** on the mean power spectrum.
 2. **2D defocus** (astigmatism + spatial field on patches). **This is the
    reported defocus** (`defocus_u` / `defocus_v` / mean in the optics CSV).
+   The astigmatism starts from torch-ctf-estimation's grid search over
+   (`defocus_u - defocus_v`, angle) on the patch-mean spectrum
+   (`astigmatism_search`, on by default). Without it the 2D fit starts at
+   1,000 Å of `defocus_u - defocus_v` with 1,000 Å Adam steps and drops to its
+   floor whenever the true value is smaller.
 3. **1D thickness grid** (300–4000 Å, 100 Å step) on a **tilt-corrected +
    equiphase** mean spectrum, using the **2D mean defocus**, log-spline
    background.
@@ -82,7 +87,10 @@ Per micrograph (if enabled):
 - `*_debug.npz` — 1D spectra, thickness CC curve, mean PS
 - `*_ctf_plots_1d.png`, `*_ctf_plots_2d.png`, `*_ctf_plots_thickness_cc.png`
 
-Optics CSV `defocus_u`/`defocus_v` are the 2D result. Thickness is
+Optics CSV `defocus_u`/`defocus_v` are the 2D result, `mean +- A` with
+torch-ctf's astigmatism `A` (half of `defocus_u - defocus_v`, as Leopard-EM
+reads it). `astig_2d_A` in the metrics CSV is `defocus_u - defocus_v`;
+`astig_search_A` / `astig_search_angle_deg` are the search's start values. Thickness is
 `thickness_angstroms` in the metrics CSV / per-image YAML.
 
 ## Command
