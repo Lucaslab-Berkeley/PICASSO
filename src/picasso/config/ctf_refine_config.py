@@ -48,6 +48,21 @@ class CtfRefineConfig(BaseModelPICASSO):
     # With the L-BFGS optimizer: refine a micrograph's astigmatism, defocus and
     # phase shift with one optimizer (True) or one per parameter group in turn.
     joint_per_micrograph_lbfgs: bool = True
+    # The magnification matrix is refined as A = s · R · U
+    # (picasso.core.core_ctf_refine_mag). These choose the parts that
+    # refine_anisotropic_mag refines:
+    # - s, the isotropic scale: the template's size relative to the micrographs'
+    #   pixel size (a wrong-sized template and a wrong pixel size look the same);
+    # - U, the anisotropy (determinant 1): the microscope's;
+    # - R, a rotation: degenerate with the particles' in-plane angles.
+    refine_mag_scale: bool = True
+    refine_mag_anisotropy: bool = True
+    refine_mag_rotation: bool = False
+    # Also write the refined isotropic scale into the results CSVs' mag_matrix. By
+    # default the CSVs keep the scale they had, and the change is reported as a
+    # template scale correction: a template's size error is not a property of the
+    # micrographs, and Leopard-EM applies the CSV matrix to the CTF as well.
+    mag_scale_in_results_csv: bool = False
 
     @model_validator(mode="after")  # type: ignore
     def validate_optimizer(self) -> Self:
@@ -89,6 +104,31 @@ class CtfRefineConfig(BaseModelPICASSO):
             raise ValueError(
                 "phase_shift_mode must be 'per_micrograph', 'per_particle', or "
                 f"'quadratic', got '{self.phase_shift_mode}'"
+            )
+        return self
+
+    @model_validator(mode="after")  # type: ignore
+    def validate_mag_parts(self) -> Self:
+        """Require some part of the matrix to refine when refining it.
+
+        Returns
+        -------
+        Self
+            The validated instance.
+
+        Raises
+        ------
+        ValueError
+            If refine_anisotropic_mag is set but no refine_mag_* flag is.
+        """
+        if self.refine_anisotropic_mag and not (
+            self.refine_mag_scale
+            or self.refine_mag_anisotropy
+            or self.refine_mag_rotation
+        ):
+            raise ValueError(
+                "refine_anisotropic_mag is set, but none of refine_mag_scale, "
+                "refine_mag_anisotropy and refine_mag_rotation is."
             )
         return self
 

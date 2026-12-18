@@ -37,6 +37,7 @@ from picasso.core.core_ctf_refine_loss import (
     per_call_kwargs,
     without_shared_template,
 )
+from picasso.core.core_ctf_refine_mag import compose_mag_matrix, format_mag_matrix
 from picasso.core.core_ctf_refine_utils import (
     accumulate_gradients_from_gpu_worker,
     apply_dataset_params,
@@ -47,6 +48,7 @@ from picasso.core.core_ctf_refine_utils import (
     count_particles,
     create_final_results_dict,
     create_gpu_setup_states,
+    dataset_leaves,
     get_particle_positions_normalized,
     output_mag_matrix,
     phase_shift_quadratic_from_quad_params,
@@ -96,6 +98,11 @@ class RefineOptions:
     setup_cache_gpu_gb: float | None = None
     setup_cache_host_gb: float | None = None
     joint_per_micrograph_lbfgs: bool = True
+    # Parts of the magnification matrix s · R · U that refine_anisotropic_mag
+    # refines (picasso.core.core_ctf_refine_mag).
+    refine_mag_scale: bool = True
+    refine_mag_anisotropy: bool = True
+    refine_mag_rotation: bool = False
 
     @property
     def refine_per_micrograph(self) -> bool:
@@ -287,14 +294,25 @@ def _micrograph_loop(
         parameters, and the returned per-micrograph state (``loss`` filled in).
     """
     pbk = get_inputs()
-    # Grad enabled so the beam-tilt Zernikes derived from the (possibly trainable)
-    # asinh parameters keep their autograd graph.
-    with torch.enable_grad():
-        apply_dataset_params(
-            pbk,
-            dataset_params["anistropic_mag"] if opts.refine_anisotropic_mag else None,
-            dataset_params["odd_zernikes"] if opts.refine_beam_tilt else None,
-        )
+
+    def apply_dataset_level(track_grad: bool) -> None:
+        """Put the magnification matrix and beam-tilt Zernikes into ``pbk``.
+
+        They are rebuilt from the dataset-level parameters for every evaluation,
+        since a backward pass frees the graph it went through. Their graph is kept
+        only when the dataset-level gradient is wanted (``track_grad``); the
+        per-micrograph optimizers see them as constants.
+        """
+        with torch.set_grad_enabled(track_grad):
+            apply_dataset_params(
+                pbk,
+                (
+                    compose_mag_matrix(dataset_params["mag_params"])
+                    if opts.refine_anisotropic_mag
+                    else None
+                ),
+                dataset_params["odd_zernikes"] if opts.refine_beam_tilt else None,
+            )
 
     csv_du = torch.as_tensor(pbk["defocus_u"]).float().reshape(-1).to(device)
     csv_dv = torch.as_tensor(pbk["defocus_v"]).float().reshape(-1).to(device)
@@ -482,12 +500,16 @@ def _micrograph_loop(
             else:
                 pbk["ctf_kwargs"]["phase_shift"] = phase_shift * scale["phase_shift"]
 
-    def evaluate(backward_weight: float | None = None) -> torch.Tensor:
+    def evaluate(
+        backward_weight: float | None = None, dataset_grad: bool = False
+    ) -> torch.Tensor:
         """Mean loss over particles.
 
         With ``backward_weight``, also accumulate the gradient of
-        ``backward_weight * mean loss``, chunk by chunk, and return it detached.
+        ``backward_weight * mean loss``, chunk by chunk, and return it detached;
+        into the dataset-level parameters only with ``dataset_grad``.
         """
+        apply_dataset_level(dataset_grad and torch.is_grad_enabled())
         apply_parameters()
         if backward_weight is None:
             return compute_micrograph_loss(pbk, opts.batch_size).mean()
@@ -572,7 +594,7 @@ def _micrograph_loop(
     # Final evaluation at the returned parameters.
     if grad_weight is not None:
         with torch.enable_grad():
-            loss = evaluate(grad_weight)
+            loss = evaluate(grad_weight, dataset_grad=True)
     else:
         with torch.no_grad():
             loss = evaluate()
@@ -705,17 +727,10 @@ def _initialize_cuda_libraries(device_list: list[torch.device]) -> None:
 def _collect_local_grads(
     local_params: dict[str, Any],
     primary_device: torch.device,
-    opts: RefineOptions,
 ) -> dict[str, torch.Tensor]:
     """Move gradients of one GPU's dataset-level copies to the primary device."""
     grads: dict[str, torch.Tensor] = {}
-    named: list[tuple[str, torch.Tensor]] = []
-    if opts.refine_anisotropic_mag:
-        named.append(("anistropic_mag", local_params["anistropic_mag"]))
-    if opts.refine_beam_tilt:
-        named.append(("asinh_Z31c", local_params["odd_zernikes"]["asinh_Z31c"]))
-        named.append(("asinh_Z31s", local_params["odd_zernikes"]["asinh_Z31s"]))
-    for name, tensor in named:
+    for name, tensor in dataset_leaves(local_params).items():
         if tensor.grad is not None:
             grads[name] = tensor.grad.detach().to(primary_device)
             tensor.grad = None
@@ -762,9 +777,8 @@ def run_ctf_refinement(
         csv_mag, consistent = common_results_mag_matrix(results_files)
         if csv_mag is not None:
             initial_mag_matrix = csv_mag
-            mag_note = (
-                "Magnification matrix from the results CSVs: "
-                f"{csv_mag.numpy().round(6).tolist()}"
+            mag_note = "Magnification matrix from the results CSVs: " + (
+                format_mag_matrix(csv_mag)
             )
         elif not consistent:
             mag_note = "The results CSVs have different magnification matrices" + (
@@ -785,9 +799,13 @@ def run_ctf_refinement(
         anisotropic_mag_lr=anisotropic_mag_lr,
         beam_tilt_lr=beam_tilt_lr,
         lbfgs_max_eval=opts.lbfgs_max_eval,
+        refine_mag_scale=opts.refine_mag_scale,
+        refine_mag_anisotropy=opts.refine_mag_anisotropy,
+        refine_mag_rotation=opts.refine_mag_rotation,
     )
-    anistropic_mag = setup_state["anistropic_mag"]
+    mag_params = setup_state["mag_params"]
     odd_zernikes = setup_state["odd_zernikes"]
+    master_leaves = dataset_leaves(setup_state)
     dataset_optimizers = [
         opt
         for opt in (setup_state["optimizer_aniso"], setup_state["optimizer_beam_tilt"])
@@ -810,6 +828,24 @@ def run_ctf_refinement(
         )
         if mag_note is not None:
             _log_message(mag_note, log_file)
+        starts_at_identity = all(
+            not bool(value.any())
+            for value in setup_state["initial_mag_params"].values()
+        )
+        if (
+            opts.refine_anisotropic_mag
+            and not opts.refine_mag_scale
+            and starts_at_identity
+        ):
+            _log_message(
+                "Warning: refining the magnification without its scale, starting "
+                "from the identity. transform_slice_2d resamples the projections "
+                "bilinearly, which is exact at the identity and blurs every other "
+                "matrix, so the loss has a cusp there and a small anisotropy may not "
+                "move off it. Refine the scale too, or start from a matrix with the "
+                "template's scale.",
+                log_file,
+            )
         _log_message(f"\nUsing {num_gpus} device(s):", log_file)
         for gpu_id, indices in enumerate(gpu_assignments):
             particles = sum(count_particles(results_files[i]) for i in indices)
@@ -852,10 +888,7 @@ def run_ctf_refinement(
             local_params = [setup_state]
         else:
             local_params = create_gpu_setup_states(
-                setup_state=setup_state,
-                device_list=device_list,
-                refine_anisotropic_mag=opts.refine_anisotropic_mag,
-                refine_beam_tilt=opts.refine_beam_tilt,
+                setup_state=setup_state, device_list=device_list
             )
 
         def sync_local_params() -> None:
@@ -864,8 +897,6 @@ def run_ctf_refinement(
                     setup_states=local_params,
                     setup_state=setup_state,
                     device_list=device_list,
-                    refine_anisotropic_mag=opts.refine_anisotropic_mag,
-                    refine_beam_tilt=opts.refine_beam_tilt,
                 )
 
         def make_job(
@@ -913,7 +944,7 @@ def run_ctf_refinement(
                     num_micrographs=num_micrographs,
                 )
                 grads = (
-                    _collect_local_grads(local_params[gpu_id], primary_device, opts)
+                    _collect_local_grads(local_params[gpu_id], primary_device)
                     if num_gpus > 1
                     else {}
                 )
@@ -923,11 +954,8 @@ def run_ctf_refinement(
             for _, grads in results.values():
                 accumulate_gradients_from_gpu_worker(
                     grads=grads,
-                    anistropic_mag=anistropic_mag,
-                    odd_zernikes=odd_zernikes,
+                    master_leaves=master_leaves,
                     primary_device=primary_device,
-                    refine_anisotropic_mag=opts.refine_anisotropic_mag,
-                    refine_beam_tilt=opts.refine_beam_tilt,
                 )
             new_states = {i: state for i, (state, _) in results.items()}
             avg_loss = sum(s.loss for s in new_states.values()) / num_micrographs
@@ -946,7 +974,7 @@ def run_ctf_refinement(
         # the dataset-level parameter values and a version of the per-micrograph
         # values. Each L-BFGS step starts by re-evaluating where the previous step
         # ended, and the loss after a step is usually the last closure's.
-        dataset_param_list = [anistropic_mag, *odd_zernikes.values()]
+        dataset_param_list = list(master_leaves.values())
         last_evaluation: dict[str, Any] = {}
         states_version = [0]
 
@@ -1029,7 +1057,7 @@ def run_ctf_refinement(
         )
         _log_message(input_cache.summary() + "\n", log_file)
 
-        global_initial_mag = anistropic_mag.detach().clone()
+        global_initial_mag = {k: v.detach().clone() for k, v in mag_params.items()}
         global_initial_zernikes = {
             k: v.detach().clone() for k, v in odd_zernikes.items()
         }
@@ -1085,7 +1113,7 @@ def run_ctf_refinement(
                 _, states, _ = evaluate_dataset(states)
                 zero_dataset_grads()
                 sync_local_params()
-                _log_dataset_params(opts, anistropic_mag, odd_zernikes, log_file)
+                _log_dataset_params(opts, mag_params, odd_zernikes, log_file)
 
             avg_loss = sum(s.loss for s in states.values()) / num_micrographs
             for i in range(num_micrographs):
@@ -1124,7 +1152,8 @@ def run_ctf_refinement(
                 )
                 with torch.no_grad():
                     if opts.refine_anisotropic_mag:
-                        anistropic_mag.copy_(global_initial_mag)
+                        for key, value in mag_params.items():
+                            value.copy_(global_initial_mag[key])
                     if opts.refine_beam_tilt:
                         for key, value in odd_zernikes.items():
                             value.copy_(global_initial_zernikes[key])
@@ -1139,7 +1168,25 @@ def run_ctf_refinement(
 
         _log_message(input_cache.summary(), log_file)
         if opts.refine_anisotropic_mag:
-            output_mag_matrix(anistropic_mag)
+            with torch.no_grad():
+                final_mag = compose_mag_matrix(mag_params)
+                scale_change = math.exp(
+                    float(mag_params["mag_log_scale"])
+                    - float(setup_state["initial_mag_params"]["mag_log_scale"])
+                )
+            output_mag_matrix(final_mag)
+            _log_message(
+                "Final magnification matrix: " + format_mag_matrix(final_mag), log_file
+            )
+            if opts.refine_mag_scale:
+                _log_message(
+                    "Template scale correction (refined isotropic scale over the "
+                    f"starting one): {scale_change:.6f}. The template matches best "
+                    f"rendered at {scale_change:.6f} x its pixel size (above 1: the "
+                    "template is too large). A wrong pixel size looks the same, so "
+                    "the scale belongs to the template / micrograph pair.",
+                    log_file,
+                )
 
         ordered = [states[i] for i in range(num_micrographs)]
         astigmatism_angle_all = torch.stack(
@@ -1181,17 +1228,15 @@ def run_ctf_refinement(
 
 def _log_dataset_params(
     opts: RefineOptions,
-    anistropic_mag: torch.Tensor,
+    mag_params: dict[str, torch.Tensor],
     odd_zernikes: dict[str, torch.Tensor],
     log_file: Any,
 ) -> None:
     """Log the current dataset-level parameters."""
     if opts.refine_anisotropic_mag:
-        _log_message(
-            "Magnification matrix: "
-            + str(anistropic_mag.detach().cpu().numpy().round(6).tolist()),
-            log_file,
-        )
+        with torch.no_grad():
+            matrix = compose_mag_matrix(mag_params)
+        _log_message("Magnification matrix: " + format_mag_matrix(matrix), log_file)
     if opts.refine_beam_tilt:
         z31c = float(ZERNIKE_SCALE * torch.sinh(odd_zernikes["asinh_Z31c"].detach()))
         z31s = float(ZERNIKE_SCALE * torch.sinh(odd_zernikes["asinh_Z31s"].detach()))
@@ -1241,6 +1286,9 @@ def refine_ctf(
     setup_cache_gpu_gb: float | None = None,
     setup_cache_host_gb: float | None = None,
     joint_per_micrograph_lbfgs: bool = True,
+    refine_mag_scale: bool = True,
+    refine_mag_anisotropy: bool = True,
+    refine_mag_rotation: bool = False,
 ) -> dict[str, Any]:
     """Refine the CTF parameters for the micrographs.
 
@@ -1315,14 +1363,22 @@ def refine_ctf(
         With L-BFGS, refine astigmatism, defocus and phase shift of a micrograph
         with one optimizer (True) or one optimizer per parameter group in turn
         (False, block-coordinate).
+    refine_mag_scale, refine_mag_anisotropy, refine_mag_rotation : bool
+        Which parts of the magnification matrix ``A = s · R · U`` that
+        ``refine_anisotropic_mag`` refines: the isotropic scale ``s`` (the
+        template's size relative to the pixel size), the anisotropy ``U``
+        (determinant 1) and the rotation ``R`` (degenerate with the particles'
+        in-plane angles). See ``picasso.core.core_ctf_refine_mag``.
 
     Returns
     -------
     dict[str, Any]
         "anistropic_mag", "odd_zernikes", "astigmatism_angle",
-        "astigmatism_magnitude", "dataset_losses", "micrograph_losses", and when
-        refined "defocus_all", "phase_shift_all" and
-        "phase_shift_quadratic_params_all".
+        "astigmatism_magnitude", "dataset_losses", "micrograph_losses", the
+        magnification parts "micrograph_mag_matrix", "template_scale_correction",
+        "mag_scale", "mag_anisotropy_percent", "mag_anisotropy_axis_deg" and
+        "mag_rotation_deg" (see ``create_final_results_dict``), and when refined
+        "defocus_all", "phase_shift_all" and "phase_shift_quadratic_params_all".
     """
     if optimizer_type not in ("lbfgs", "adam"):
         raise ValueError(
@@ -1359,6 +1415,9 @@ def refine_ctf(
         setup_cache_gpu_gb=setup_cache_gpu_gb,
         setup_cache_host_gb=setup_cache_host_gb,
         joint_per_micrograph_lbfgs=joint_per_micrograph_lbfgs,
+        refine_mag_scale=refine_mag_scale,
+        refine_mag_anisotropy=refine_mag_anisotropy,
+        refine_mag_rotation=refine_mag_rotation,
     )
     return run_ctf_refinement(
         template=template,
