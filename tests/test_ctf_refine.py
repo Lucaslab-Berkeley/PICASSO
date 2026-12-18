@@ -5,6 +5,7 @@ synthetic loss so the control flow can be checked on the CPU.
 """
 
 import json
+import math
 import sys
 from typing import Any
 
@@ -18,7 +19,15 @@ from picasso.core.core_ctf_refine_loss import (
     _make_rfft_hermitian,
     compute_particle_z_scores,
 )
-from picasso.core.core_ctf_refine_utils import check_convergence
+from picasso.core.core_ctf_refine_mag import (
+    compose_mag_matrix,
+    decompose_mag_matrix,
+    describe_mag_matrix,
+)
+from picasso.core.core_ctf_refine_utils import (
+    check_convergence,
+    read_results_mag_matrix,
+)
 from picasso.managers.ctf_refine_manager import CTFRefineManager
 
 # ---------------------------------------------------------------------------
@@ -30,6 +39,7 @@ CSV_DU, CSV_DV, CSV_ANGLE = 12100.0, 11700.0, 30.0  # magnitude 400 A in the CSV
 TRUE_ANGLE, TRUE_MAG = 35.0, 450.0
 TRUE_DEFOCUS = torch.linspace(-60.0, 60.0, N_PARTICLES)
 TRUE_PHASE = 20.0
+TRUE_Z31C, TRUE_Z31S = 30.0, -20.0
 
 
 class SyntheticProblem:
@@ -67,7 +77,13 @@ class SyntheticProblem:
         magnitude = pbk["defocus_u"] - pbk["defocus_v"]
         true_mean = (CSV_DU + CSV_DV) / 2 + TRUE_DEFOCUS
         phase = torch.as_tensor(pbk["ctf_kwargs"]["phase_shift"])
-        return (
+        beam_tilt = 0.0
+        zernikes = pbk["ctf_kwargs"].get("odd_zernikes")
+        if zernikes is not None:
+            beam_tilt = ((zernikes["Z31c"] - TRUE_Z31C) / 10.0) ** 2 + (
+                (zernikes["Z31s"] - TRUE_Z31S) / 10.0
+            ) ** 2
+        return beam_tilt + (
             ((mean_df - true_mean) / 100.0) ** 2
             + ((magnitude - TRUE_MAG) / 100.0) ** 2
             # Astigmatism angles are periodic in 180 degrees, as in a real CTF.
@@ -863,3 +879,267 @@ def test_joint_lbfgs_uses_one_optimizer(synthetic, monkeypatch):
         joint_per_micrograph_lbfgs=False,
     )
     assert len(created) == 4  # two groups per micrograph
+
+
+# ---------------------------------------------------------------------------
+# Magnification matrix as scale x rotation x anisotropy
+# ---------------------------------------------------------------------------
+
+
+def _mag(
+    scale: float = 1.0, a: float = 0.0, b: float = 0.0, rotation: float = 0.0
+) -> torch.Tensor:
+    return compose_mag_matrix(
+        {
+            "mag_log_scale": torch.tensor(math.log(scale)),
+            "mag_anisotropy": torch.tensor([a, b]),
+            "mag_rotation": torch.tensor(rotation),
+        }
+    )
+
+
+def test_mag_matrix_decomposition_round_trip():
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(50):
+        log_scale, rotation = (0.05 * torch.randn(2, generator=generator)).tolist()
+        a, b = (0.05 * torch.randn(2, generator=generator)).tolist()
+        matrix = _mag(math.exp(log_scale), a, b, rotation)
+        parts = decompose_mag_matrix(matrix)
+        assert float(parts["mag_log_scale"]) == pytest.approx(log_scale, abs=1e-6)
+        assert parts["mag_anisotropy"].tolist() == pytest.approx([a, b], abs=1e-6)
+        assert float(parts["mag_rotation"]) == pytest.approx(rotation, abs=1e-6)
+        torch.testing.assert_close(compose_mag_matrix(parts), matrix)
+    # The anisotropy part is symmetric with determinant 1.
+    anisotropy = _mag(1.0, 0.03, -0.02)
+    torch.testing.assert_close(anisotropy, anisotropy.T)
+    assert float(torch.linalg.det(anisotropy)) == pytest.approx(1.0, abs=1e-6)
+    with pytest.raises(ValueError, match="positive determinant"):
+        decompose_mag_matrix(torch.tensor([[1.0, 0.0], [0.0, -1.0]]))
+
+
+def test_mag_matrix_description_matches_eigenvalues():
+    matrix = _mag(1.003, 0.004, 0.003)
+    eigenvalues, eigenvectors = torch.linalg.eigh(matrix.double())
+    parts = describe_mag_matrix(matrix)
+    assert parts["scale"] == pytest.approx(
+        math.sqrt(float(torch.linalg.det(matrix))), abs=1e-6
+    )
+    spread = float(eigenvalues[1] - eigenvalues[0]) / float(eigenvalues.mean())
+    assert parts["anisotropy_percent"] == pytest.approx(100.0 * spread, rel=1e-3)
+    axis = eigenvectors[:, 1]
+    assert parts["anisotropy_axis_deg"] == pytest.approx(
+        math.degrees(math.atan(float(axis[1]) / float(axis[0]))), abs=0.01
+    )
+    assert parts["rotation_deg"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_mag_gradient_is_finite_at_identity():
+    params = {
+        k: v.requires_grad_(True) for k, v in decompose_mag_matrix(torch.eye(2)).items()
+    }
+    compose_mag_matrix(params).sum().backward()
+    for value in params.values():
+        assert torch.isfinite(value.grad).all()
+
+
+def test_mag_scale_above_one_shrinks_the_projection():
+    """Convention behind the template scale correction, and y is the first axis.
+
+    The projection with matrix A is the unmagnified one sampled at A r, so a
+    scale above 1 along y shrinks the image along y.
+    """
+    from torch_fourier_slice import transform_slice_2d
+
+    n, sigma, scale = 64, 4.0, 1.1
+    yy, xx = torch.meshgrid(
+        torch.arange(n) - n // 2, torch.arange(n) - n // 2, indexing="ij"
+    )
+
+    def gaussian(sigma_y: float, sigma_x: float) -> torch.Tensor:
+        return torch.exp(-((yy / sigma_y) ** 2 + (xx / sigma_x) ** 2) / 2)
+
+    # rfft with DC at the centre along y, as the loss passes the slices.
+    dft = torch.fft.fftshift(
+        torch.fft.rfft2(torch.fft.ifftshift(gaussian(sigma, sigma))), dim=-2
+    )
+    out = transform_slice_2d(
+        projection_image_dfts=dft[None],
+        rfft_shape=tuple(dft.shape),
+        stack_shape=(1,),
+        transform_matrix=torch.tensor([[scale, 0.0], [0.0, 1.0]]),
+    )[0]
+    projection = torch.fft.fftshift(
+        torch.fft.irfft2(torch.fft.ifftshift(out, dim=-2), s=(n, n))
+    )
+
+    def error(reference: torch.Tensor) -> float:
+        return float((projection - reference).norm() / reference.norm())
+
+    shrunk_along_y = error(gaussian(sigma / scale, sigma))
+    assert shrunk_along_y < 0.02  # residual: the bilinear resampling
+    assert shrunk_along_y < error(gaussian(sigma * scale, sigma)) / 5
+    assert shrunk_along_y < error(gaussian(sigma, sigma / scale)) / 5
+
+
+MAG_TARGET = {"scale": 1.01, "a": 0.006, "b": -0.004}
+# L-BFGS at lr 1 on the quadratic synthetic loss (the default lr creeps).
+MAG_FIT = {
+    "refine_anisotropic_mag": True,
+    "per_dataset_iterations": 10,
+    "anisotropic_mag_lr": 1.0,
+}
+
+
+def test_mag_scale_and_anisotropy_reach_target(synthetic):
+    synthetic.target_mag = _mag(**MAG_TARGET)
+    result = run(**MAG_FIT)
+    torch.testing.assert_close(
+        result["anistropic_mag"], synthetic.target_mag, atol=1e-4, rtol=0
+    )
+    assert result["mag_scale"] == pytest.approx(1.01, abs=1e-4)
+    assert result["mag_rotation_deg"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_mag_scale_only_leaves_anisotropy(synthetic):
+    synthetic.target_mag = _mag(**MAG_TARGET)
+    result = run(**MAG_FIT, refine_mag_anisotropy=False)
+    assert result["mag_anisotropy_percent"] == pytest.approx(0.0, abs=1e-6)
+    # The best s for s * I against the target is the mean of its diagonal.
+    expected = float(torch.trace(synthetic.target_mag)) / 2.0
+    assert result["mag_scale"] == pytest.approx(expected, abs=1e-4)
+
+
+def test_mag_anisotropy_only_leaves_scale(synthetic):
+    synthetic.target_mag = _mag(**MAG_TARGET)
+    result = run(**MAG_FIT, refine_mag_scale=False)
+    target = describe_mag_matrix(synthetic.target_mag)
+    assert result["mag_scale"] == pytest.approx(1.0, abs=1e-6)
+    assert result["mag_anisotropy_percent"] == pytest.approx(
+        target["anisotropy_percent"], rel=0.05
+    )
+    assert result["mag_anisotropy_axis_deg"] == pytest.approx(
+        target["anisotropy_axis_deg"], abs=0.5
+    )
+
+
+def test_mag_rotation_refined_only_when_asked(synthetic):
+    synthetic.target_mag = _mag(1.0, 0.005, 0.0, rotation=0.01)
+    fixed = run(**MAG_FIT)
+    assert fixed["mag_rotation_deg"] == pytest.approx(0.0, abs=1e-6)
+    rotated = run(**MAG_FIT, refine_mag_rotation=True)
+    assert rotated["mag_rotation_deg"] == pytest.approx(math.degrees(0.01), abs=0.01)
+
+
+def test_mag_needs_a_part_to_refine():
+    with pytest.raises(ValueError, match="refine_mag_scale"):
+        CtfRefineConfig(
+            refine_anisotropic_mag=True,
+            refine_mag_scale=False,
+            refine_mag_anisotropy=False,
+        )
+    with pytest.raises(ValueError, match="refine_mag_scale"):
+        run(
+            refine_anisotropic_mag=True,
+            refine_mag_scale=False,
+            refine_mag_anisotropy=False,
+        )
+
+
+def test_micrograph_matrix_keeps_starting_scale(synthetic, tmp_path):
+    start = _mag(scale=1.02)
+    files = [
+        _write_results_csv(
+            tmp_path / f"m{k}_results.csv", str(start.flatten().tolist())
+        )
+        for k in (0, 1)
+    ]
+    synthetic.target_mag = _mag(scale=1.0, a=0.005, b=0.002)
+    result = run(**MAG_FIT, results_files=files)
+    torch.testing.assert_close(
+        result["anistropic_mag"], synthetic.target_mag, atol=1e-4, rtol=0
+    )
+    torch.testing.assert_close(
+        result["micrograph_mag_matrix"],
+        1.02 * synthetic.target_mag,
+        atol=1e-4,
+        rtol=0,
+    )
+    assert result["template_scale_correction"] == pytest.approx(1.0 / 1.02, abs=1e-4)
+
+
+@pytest.mark.parametrize("scale_in_csv", [False, True])
+def test_csv_writer_mag_matrix_scale(tmp_path, scale_in_csv):
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    _write_results_csv(results_dir / "a_results.csv", "[1.0, 0.0, 0.0, 1.0]")
+    manager = CTFRefineManager.model_construct(
+        input_config=InputConfig.model_construct(
+            template_path="unused.mrc",
+            template_box_size=(4, 4),
+            results_directory=str(results_dir),
+            results_pattern="*_results.csv",
+            batch_size=8,
+        ),
+        output_config=OutputConfig(output_directory=str(tmp_path / "out")),
+        computational_config=None,
+        ctf_refine_config=CtfRefineConfig(
+            refine_anisotropic_mag=True, mag_scale_in_results_csv=scale_in_csv
+        ),
+        preprocessing_filters=None,
+    )
+    full = _mag(scale=0.997, a=0.002, b=0.001)
+    micrograph = _mag(scale=1.0, a=0.002, b=0.001)
+    manager.updated_results_csvs(
+        {
+            "anistropic_mag": full,
+            "micrograph_mag_matrix": micrograph,
+            "odd_zernikes": {"Z31c": torch.tensor(0.0), "Z31s": torch.tensor(0.0)},
+            "astigmatism_angle": torch.tensor([0.0]),
+            "astigmatism_magnitude": torch.tensor([0.0]),
+        }
+    )
+    written = read_results_mag_matrix(
+        str(tmp_path / "out" / "a_results_ctf-refine.csv")
+    )
+    assert written is not None
+    torch.testing.assert_close(written, full if scale_in_csv else micrograph)
+
+
+def test_beam_tilt_with_per_micrograph_refinement(synthetic):
+    """Per-micrograph closures must not backpropagate through the Zernikes twice."""
+    result = run(
+        refine_beam_tilt=True,
+        refine_astigmatism=True,
+        per_dataset_iterations=2,
+        beam_tilt_lr=1e-6,
+    )
+    torch.testing.assert_close(
+        result["astigmatism_magnitude"], torch.full((2,), TRUE_MAG), atol=1.0, rtol=0
+    )
+    assert torch.isfinite(result["odd_zernikes"]["Z31c"])
+
+
+def test_two_devices_match_one(synthetic):
+    synthetic.target_mag = _mag(**MAG_TARGET)
+    kwargs = {
+        "refine_anisotropic_mag": True,
+        "refine_beam_tilt": True,
+        "refine_astigmatism": True,
+        "per_dataset_iterations": 4,
+        "beam_tilt_lr": 1e-6,
+    }
+    one = run(**kwargs)
+    two = run(device_list=[torch.device("cpu"), torch.device("cpu")], **kwargs)
+    torch.testing.assert_close(one["anistropic_mag"], two["anistropic_mag"])
+    for key in ("Z31c", "Z31s"):
+        torch.testing.assert_close(one["odd_zernikes"][key], two["odd_zernikes"][key])
+    assert [loss for _, loss in one["dataset_losses"]] == pytest.approx(
+        [loss for _, loss in two["dataset_losses"]]
+    )
+
+
+def test_warns_when_anisotropy_starts_on_the_identity_cusp(synthetic, capsys):
+    run(refine_anisotropic_mag=True, refine_mag_scale=False, per_dataset_iterations=1)
+    assert "cusp" in capsys.readouterr().out
+    run(refine_anisotropic_mag=True, per_dataset_iterations=1)
+    assert "cusp" not in capsys.readouterr().out

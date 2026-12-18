@@ -12,44 +12,34 @@ from leopard_em.pydantic_models.data_structures import ParticleStack
 from leopard_em.utils.backend_setup import setup_particle_backend_kwargs
 
 from picasso.core.core_ctf_refine_loss import compute_particle_z_scores
+from picasso.core.core_ctf_refine_mag import (
+    MAG_PARAM_NAMES,
+    compose_mag_matrix,
+    decompose_mag_matrix,
+    describe_mag_matrix,
+    micrograph_mag_matrix,
+)
 from picasso.utils.data_io import read_mrc_image_shape
 
 
 def output_mag_matrix(mag_matrix: torch.Tensor) -> None:
-    """Output magnification matrix with axis of stretching and anisotropy.
+    """Print a magnification matrix with its scale, anisotropy and rotation.
 
     Parameters
     ----------
     mag_matrix : torch.Tensor
-        2x2 anisotropic magnification matrix.
+        2x2 magnification matrix (see ``picasso.core.core_ctf_refine_mag``).
     """
-    mag_np = mag_matrix.detach().cpu().numpy()
+    parts = describe_mag_matrix(mag_matrix)
     print("\nMagnification Matrix:")
-    print(mag_np)
-
-    eigenvalues, eigenvectors = np.linalg.eig(mag_np)
-    eigenvalues = np.real(eigenvalues)
-    eigenvectors = np.real(eigenvectors)
-
-    max_idx = np.argmax(np.abs(eigenvalues))
-    lambda_max = eigenvalues[max_idx]
-    lambda_min = eigenvalues[1 - max_idx]
-
-    eigenvector = eigenvectors[:, max_idx]
-    norm = np.linalg.norm(eigenvector)
-    if norm > 1e-10:
-        eigenvector = eigenvector / norm
-
-    angle_deg = math.degrees(math.atan2(eigenvector[1], eigenvector[0]))
-
-    mean_mag = (lambda_max + lambda_min) / 2.0
-    if abs(mean_mag) > 1e-10:
-        anisotropy_pct = abs(lambda_max - lambda_min) / abs(mean_mag) * 100.0
-    else:
-        anisotropy_pct = 0.0
-
-    print(f"Axis of stretching: {angle_deg:.2f} degrees")
-    print(f"Magnification anisotropy: {anisotropy_pct:.2f}%")
+    print(mag_matrix.detach().cpu().numpy())
+    print(f"Isotropic scale: {parts['scale']:.6f}")
+    print(
+        f"Axis of stretching: {parts['anisotropy_axis_deg']:.2f} degrees "
+        "(from y toward x)"
+    )
+    print(f"Magnification anisotropy: {parts['anisotropy_percent']:.4f}%")
+    print(f"Rotation: {parts['rotation_deg']:.4f} degrees")
     print()
 
 
@@ -333,17 +323,17 @@ def compute_micrograph_loss(
 
 
 def create_optimizer_aniso(
-    anistropic_mag: torch.Tensor,
+    params: list[torch.Tensor],
     optimizer_type: str = "adam",
     lr: float = 0.005,
     max_eval: int = 5,
 ) -> torch.optim.Optimizer | None:
-    """Create optimizer for anisotropic magnification.
+    """Create optimizer for the magnification parameters.
 
     Parameters
     ----------
-    anistropic_mag : torch.Tensor
-        Anisotropic magnification matrix parameter.
+    params : list[torch.Tensor]
+        The refined magnification parameters (see ``setup_refinement_parameters``).
     optimizer_type : str, optional
         Type of optimizer to create. Either "adam" or "lbfgs". Defaults to "adam".
     lr : float, optional
@@ -358,13 +348,13 @@ def create_optimizer_aniso(
     """
     if optimizer_type == "lbfgs":
         return torch.optim.LBFGS(
-            [anistropic_mag],
+            params,
             lr=lr,
             line_search_fn="strong_wolfe",
             max_eval=max_eval,
         )
     elif optimizer_type == "adam":
-        return torch.optim.Adam([anistropic_mag], lr=lr)
+        return torch.optim.Adam(params, lr=lr)
     else:
         raise ValueError(f"Unknown optimizer type: {optimizer_type}")
 
@@ -419,8 +409,16 @@ def setup_refinement_parameters(
     anisotropic_mag_lr: float = 0.005,
     beam_tilt_lr: float = 1.0,
     lbfgs_max_eval: int = 5,
+    refine_mag_scale: bool = True,
+    refine_mag_anisotropy: bool = True,
+    refine_mag_rotation: bool = False,
 ) -> dict[str, Any]:
     """Set up refinement parameters and optimizers.
+
+    The magnification matrix is held as its parts (``"mag_params"``: log scale,
+    anisotropy, rotation; see ``picasso.core.core_ctf_refine_mag``); with
+    ``refine_anisotropic_mag`` the parts selected by the ``refine_mag_*`` flags are
+    refined. ``"initial_mag_params"`` keeps their starting values.
 
     Parameters
     ----------
@@ -429,11 +427,11 @@ def setup_refinement_parameters(
     device : torch.device
         The device to use for computation.
     refine_anisotropic_mag : bool
-        Whether to refine the anisotropic magnitude.
+        Whether to refine the magnification matrix.
     refine_beam_tilt : bool
         Whether to refine the beam tilt.
     initial_mag_matrix : torch.Tensor | None, optional
-        The initial mag matrix.
+        The initial mag matrix (identity if None).
     initial_odd_zernikes : dict[str, torch.Tensor] | None, optional
         The initial odd zernikes.
     optimizer_type : str, optional
@@ -444,37 +442,49 @@ def setup_refinement_parameters(
         Learning rate for beam tilt optimizer. Defaults to 1.0.
     lbfgs_max_eval : int, optional
         Maximum number of closure evaluations for L-BFGS optimizers. Defaults to 5.
+    refine_mag_scale, refine_mag_anisotropy, refine_mag_rotation : bool, optional
+        Which parts of the magnification matrix ``refine_anisotropic_mag`` refines:
+        isotropic scale, anisotropy and rotation. Default: scale and anisotropy.
 
     Returns
     -------
     dict[str, Any]
         Dictionary containing setup state including parameters and optimizers.
+
+    Raises
+    ------
+    ValueError
+        If ``refine_anisotropic_mag`` is set but no part of the matrix is refined.
     """
     optimizer_aniso = None
     optimizer_beam_tilt = None
 
+    start = decompose_mag_matrix(
+        torch.eye(2) if initial_mag_matrix is None else initial_mag_matrix
+    )
+    refined_parts = {
+        "mag_log_scale": refine_mag_scale,
+        "mag_anisotropy": refine_mag_anisotropy,
+        "mag_rotation": refine_mag_rotation,
+    }
+    if refine_anisotropic_mag and not any(refined_parts.values()):
+        raise ValueError(
+            "refine_anisotropic_mag is set, but none of refine_mag_scale, "
+            "refine_mag_anisotropy and refine_mag_rotation is."
+        )
+    mag_params = {
+        name: start[name]
+        .to(device)
+        .requires_grad_(refine_anisotropic_mag and refined_parts[name])
+        for name in MAG_PARAM_NAMES
+    }
     if refine_anisotropic_mag:
-        if initial_mag_matrix is not None:
-            anistropic_mag = (
-                initial_mag_matrix.detach()
-                .clone()
-                .float()
-                .to(device)
-                .requires_grad_(True)
-            )
-        else:
-            anistropic_mag = torch.eye(2, 2, device=device, requires_grad=True)
         optimizer_aniso = create_optimizer_aniso(
-            anistropic_mag,
+            [p for p in mag_params.values() if p.requires_grad],
             optimizer_type,
             lr=anisotropic_mag_lr,
             max_eval=lbfgs_max_eval,
         )
-    else:
-        if initial_mag_matrix is not None:
-            anistropic_mag = initial_mag_matrix.to(device)
-        else:
-            anistropic_mag = torch.eye(2, 2, device=device)
 
     if refine_beam_tilt:
         # Scale factor for asinh transformation (values expected in range ~[-1e6, 1e6])
@@ -526,7 +536,8 @@ def setup_refinement_parameters(
     defocus_offsets = torch.tensor([0.0], device=device)
 
     return {
-        "anistropic_mag": anistropic_mag,
+        "mag_params": mag_params,
+        "initial_mag_params": {k: v.detach().clone() for k, v in mag_params.items()},
         "odd_zernikes": odd_zernikes,
         "optimizer_aniso": optimizer_aniso,
         "optimizer_beam_tilt": optimizer_beam_tilt,
@@ -658,13 +669,24 @@ def count_particles(results_path: str) -> int:
         return 1
 
 
+def dataset_leaves(state: dict[str, Any]) -> dict[str, torch.Tensor]:
+    """A setup state's dataset-level parameters by name.
+
+    The magnification parts (``"mag_params"``) and the beam-tilt Zernikes in asinh
+    space (``"odd_zernikes"``); the refined ones require grad.
+    """
+    return {**state["mag_params"], **state["odd_zernikes"]}
+
+
 def create_gpu_setup_states(
     setup_state: dict[str, Any],
     device_list: list[torch.device],
-    refine_anisotropic_mag: bool,
-    refine_beam_tilt: bool,
 ) -> list[dict[str, Any]]:
     """Create setup state copies for each GPU.
+
+    Each copy's dataset-level parameters are separate tensors that require grad
+    when the master's do, so every GPU accumulates its own gradients; the driver
+    collects them and adds them to the master's.
 
     Parameters
     ----------
@@ -672,48 +694,34 @@ def create_gpu_setup_states(
         Master setup state.
     device_list : list[torch.device]
         List of devices.
-    refine_anisotropic_mag : bool
-        Whether to refine anisotropic magnification.
-    refine_beam_tilt : bool
-        Whether to refine beam tilt.
 
     Returns
     -------
     list[dict[str, Any]]
         List of setup states, one per GPU.
     """
-    anistropic_mag = setup_state["anistropic_mag"]
-    odd_zernikes = setup_state["odd_zernikes"]
+
+    def local(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+        return tensor.detach().clone().to(device).requires_grad_(tensor.requires_grad)
 
     setup_states = []
     for device in device_list:
-        if refine_anisotropic_mag:
-            aniso_mag_gpu = anistropic_mag.to(device).detach().requires_grad_(True)
-        else:
-            aniso_mag_gpu = anistropic_mag.to(device)
-        if refine_beam_tilt:
-            asinh_z31c_gpu = (
-                odd_zernikes["asinh_Z31c"].to(device).detach().requires_grad_(True)
-            )
-            asinh_z31s_gpu = (
-                odd_zernikes["asinh_Z31s"].to(device).detach().requires_grad_(True)
-            )
-        else:
-            asinh_z31c_gpu = odd_zernikes["asinh_Z31c"].to(device)
-            asinh_z31s_gpu = odd_zernikes["asinh_Z31s"].to(device)
-        state_copy = {
-            "anistropic_mag": aniso_mag_gpu,
-            "odd_zernikes": {
-                "asinh_Z31c": asinh_z31c_gpu,
-                "asinh_Z31s": asinh_z31s_gpu,
-            },
-            "pixel_size_offsets": setup_state["pixel_size_offsets"].to(device),
-            "euler_angle_offsets": setup_state["euler_angle_offsets"].to(device),
-            "defocus_offsets": setup_state["defocus_offsets"].to(device),
-            "optimizer_aniso": None,
-            "optimizer_beam_tilt": None,
-        }
-        setup_states.append(state_copy)
+        setup_states.append(
+            {
+                "mag_params": {
+                    k: local(v, device) for k, v in setup_state["mag_params"].items()
+                },
+                "initial_mag_params": setup_state["initial_mag_params"],
+                "odd_zernikes": {
+                    k: local(v, device) for k, v in setup_state["odd_zernikes"].items()
+                },
+                "pixel_size_offsets": setup_state["pixel_size_offsets"].to(device),
+                "euler_angle_offsets": setup_state["euler_angle_offsets"].to(device),
+                "defocus_offsets": setup_state["defocus_offsets"].to(device),
+                "optimizer_aniso": None,
+                "optimizer_beam_tilt": None,
+            }
+        )
     return setup_states
 
 
@@ -721,8 +729,6 @@ def update_gpu_setup_states(
     setup_states: list[dict[str, Any]],
     setup_state: dict[str, Any],
     device_list: list[torch.device],
-    refine_anisotropic_mag: bool,
-    refine_beam_tilt: bool,
 ) -> None:
     """Update GPU-local setup states with master parameter values.
 
@@ -734,26 +740,11 @@ def update_gpu_setup_states(
         Master setup state with updated parameters.
     device_list : list[torch.device]
         List of devices.
-    refine_anisotropic_mag : bool
-        Whether to refine anisotropic magnification.
-    refine_beam_tilt : bool
-        Whether to refine beam tilt.
     """
-    anistropic_mag = setup_state["anistropic_mag"]
-    odd_zernikes = setup_state["odd_zernikes"]
-
-    for gpu_id, device in enumerate(device_list):
-        if refine_anisotropic_mag:
-            setup_states[gpu_id]["anistropic_mag"].data.copy_(
-                anistropic_mag.data.to(device)
-            )
-        if refine_beam_tilt:
-            setup_states[gpu_id]["odd_zernikes"]["asinh_Z31c"].data.copy_(
-                odd_zernikes["asinh_Z31c"].data.to(device)
-            )
-            setup_states[gpu_id]["odd_zernikes"]["asinh_Z31s"].data.copy_(
-                odd_zernikes["asinh_Z31s"].data.to(device)
-            )
+    master = dataset_leaves(setup_state)
+    for state, device in zip(setup_states, device_list, strict=True):
+        for name, tensor in dataset_leaves(state).items():
+            tensor.data.copy_(master[name].data.to(device))
 
 
 def check_convergence(
@@ -834,13 +825,32 @@ def create_final_results_dict(
     Returns
     -------
     dict[str, Any]
-        Final results dictionary.
+        Final results dictionary. ``"anistropic_mag"`` is the refined matrix
+        ``s · R · U``. ``"micrograph_mag_matrix"`` is the same matrix with the
+        starting isotropic scale (what the results CSVs get by default), and
+        ``"template_scale_correction"`` the refined scale over the starting one:
+        the template matches best rendered at that factor times its pixel size.
+        ``"mag_scale"``, ``"mag_anisotropy_percent"``,
+        ``"mag_anisotropy_axis_deg"`` and ``"mag_rotation_deg"`` describe the
+        refined matrix (see ``picasso.core.core_ctf_refine_mag``).
     """
+    mag_params = {k: v.detach() for k, v in setup_state["mag_params"].items()}
+    start_log_scale = setup_state["initial_mag_params"]["mag_log_scale"]
+    mag_matrix = compose_mag_matrix(mag_params)
+    parts = describe_mag_matrix(mag_matrix)
     # Convert from asinh space to actual values for final results
     odd_zernikes_asinh = setup_state["odd_zernikes"]
     zernike_scale = 1e6
     result = {
-        "anistropic_mag": setup_state["anistropic_mag"].detach(),
+        "anistropic_mag": mag_matrix,
+        "micrograph_mag_matrix": micrograph_mag_matrix(mag_params, start_log_scale),
+        "template_scale_correction": math.exp(
+            float(mag_params["mag_log_scale"]) - float(start_log_scale)
+        ),
+        "mag_scale": parts["scale"],
+        "mag_anisotropy_percent": parts["anisotropy_percent"],
+        "mag_anisotropy_axis_deg": parts["anisotropy_axis_deg"],
+        "mag_rotation_deg": parts["rotation_deg"],
         "odd_zernikes": {
             "Z31c": (
                 zernike_scale * torch.sinh(odd_zernikes_asinh["asinh_Z31c"])
@@ -867,47 +877,24 @@ def create_final_results_dict(
 
 def accumulate_gradients_from_gpu_worker(
     grads: dict[str, torch.Tensor],
-    anistropic_mag: torch.Tensor,
-    odd_zernikes: dict[str, torch.Tensor],
+    master_leaves: dict[str, torch.Tensor],
     primary_device: torch.device,
-    refine_anisotropic_mag: bool,
-    refine_beam_tilt: bool,
 ) -> None:
-    """Accumulate gradients from GPU worker to master parameters.
+    """Add gradients collected from a GPU worker to the master parameters.
 
     Parameters
     ----------
     grads : dict[str, torch.Tensor]
-        Dictionary of gradients collected from GPU worker.
-    anistropic_mag : torch.Tensor
-        Master anisotropic magnification parameter.
-    odd_zernikes : dict[str, torch.Tensor]
-        Master odd Zernike coefficients.
+        Gradients by parameter name (as in ``dataset_leaves``).
+    master_leaves : dict[str, torch.Tensor]
+        The master dataset-level parameters (``dataset_leaves(setup_state)``).
     primary_device : torch.device
         Primary device for master parameters.
-    refine_anisotropic_mag : bool
-        Whether to refine anisotropic magnification.
-    refine_beam_tilt : bool
-        Whether to refine beam tilt.
     """
-    if refine_anisotropic_mag and "anistropic_mag" in grads:
-        if anistropic_mag.grad is None:
-            anistropic_mag.grad = grads["anistropic_mag"].to(primary_device)
+    for name, grad in grads.items():
+        leaf = master_leaves[name]
+        grad = grad.to(primary_device)
+        if leaf.grad is None:
+            leaf.grad = grad.clone()
         else:
-            anistropic_mag.grad.add_(grads["anistropic_mag"].to(primary_device))
-
-    if refine_beam_tilt:
-        if "asinh_Z31c" in grads:
-            if odd_zernikes["asinh_Z31c"].grad is None:
-                odd_zernikes["asinh_Z31c"].grad = grads["asinh_Z31c"].to(primary_device)
-            else:
-                odd_zernikes["asinh_Z31c"].grad.add_(
-                    grads["asinh_Z31c"].to(primary_device)
-                )
-        if "asinh_Z31s" in grads:
-            if odd_zernikes["asinh_Z31s"].grad is None:
-                odd_zernikes["asinh_Z31s"].grad = grads["asinh_Z31s"].to(primary_device)
-            else:
-                odd_zernikes["asinh_Z31s"].grad.add_(
-                    grads["asinh_Z31s"].to(primary_device)
-                )
+            leaf.grad.add_(grad)

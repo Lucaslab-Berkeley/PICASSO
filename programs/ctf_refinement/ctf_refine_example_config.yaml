@@ -41,9 +41,23 @@ ctf_refine_config:
   # Optimizer to use for CTF refinement: 'lbfgs' or 'adam'
   # (optional, default: 'lbfgs')
   optimizer: 'lbfgs'
-  # Whether to refine anisotropic magnification (optional, default: false)
+  # Whether to refine the magnification matrix (optional, default: false)
   refine_anisotropic_mag: false
-  
+  # The matrix is refined as A = s * R * U. Which parts to refine:
+  # - s, the isotropic scale: the template's size relative to the micrographs'
+  #   pixel size (a wrong-sized template looks the same as a wrong pixel size)
+  #   (optional, default: true)
+  refine_mag_scale: true
+  # - U, the anisotropy (determinant 1): the microscope's (optional, default: true)
+  refine_mag_anisotropy: true
+  # - R, a rotation, which the particles' in-plane angles already absorb
+  #   (optional, default: false)
+  refine_mag_rotation: false
+  # Also write the refined scale s into the results CSVs' mag_matrix. If false, the
+  # CSVs keep their scale and the change is reported as a template scale
+  # correction in the log (optional, default: false)
+  mag_scale_in_results_csv: false
+
   # Whether to refine astigmatism per micrograph (optional, default: false)
   refine_astigmatism: false
   

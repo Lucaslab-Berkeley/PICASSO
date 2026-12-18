@@ -133,6 +133,9 @@ class CTFRefineManager(BaseModelPICASSO):
             "joint_per_micrograph_lbfgs": (
                 self.ctf_refine_config.joint_per_micrograph_lbfgs
             ),
+            "refine_mag_scale": self.ctf_refine_config.refine_mag_scale,
+            "refine_mag_anisotropy": self.ctf_refine_config.refine_mag_anisotropy,
+            "refine_mag_rotation": self.ctf_refine_config.refine_mag_rotation,
         }
 
         return backend_kwargs
@@ -335,12 +338,20 @@ class CTFRefineManager(BaseModelPICASSO):
             # Only columns of refined parameters are written; the results dict
             # always carries mag matrix, Zernikes and astigmatism, and writing
             # unrefined values would overwrite what the CSV already holds.
-            # Update mag_matrix
+            # Update mag_matrix: by default with the starting isotropic scale
+            # ("micrograph_mag_matrix"), since the refined scale also absorbs the
+            # template's size error; results of older runs have only the full
+            # refined matrix.
             if (
                 self.ctf_refine_config.refine_anisotropic_mag
                 and "anistropic_mag" in refined_ctf_params
             ):
-                mag_matrix = refined_ctf_params["anistropic_mag"]
+                if self.ctf_refine_config.mag_scale_in_results_csv:
+                    mag_matrix = refined_ctf_params["anistropic_mag"]
+                else:
+                    mag_matrix = refined_ctf_params.get(
+                        "micrograph_mag_matrix", refined_ctf_params["anistropic_mag"]
+                    )
                 # Convert 2x2 matrix to flat list [a, b, c, d]
                 if isinstance(mag_matrix, torch.Tensor):
                     mag_np = mag_matrix.cpu().numpy()
