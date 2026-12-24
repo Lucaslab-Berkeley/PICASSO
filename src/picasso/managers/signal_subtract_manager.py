@@ -9,10 +9,12 @@ import numpy as np
 import pandas as pd
 import torch
 from leopard_em.pydantic_models.config import PreprocessingFilters
-from pydantic import Field
+from pydantic import Field, model_validator
+from typing_extensions import Self
 
 from picasso.config import (
     ComputationalConfig,
+    DepthSumsConfig,
     InputConfig,
     OutputConfig,
     SignalSubtractConfig,
@@ -20,6 +22,7 @@ from picasso.config import (
 from picasso.core.core_signal_subtract import core_subtract_particles
 from picasso.utils.custom_types import BaseModelPICASSO
 from picasso.utils.data_io import get_results_files, load_template_tensor
+from picasso.utils.depth_sums_io import DepthSumsFiles, write_image
 
 
 class SignalSubtractManager(BaseModelPICASSO):
@@ -44,6 +47,11 @@ class SignalSubtractManager(BaseModelPICASSO):
         Amplitude mode, deduplication, footprint, B-factor.
     preprocessing_filters : PreprocessingFilters
         Whitening and bandpass filters for the fit (as for CTF refinement).
+    depth_sums : list[DepthSumsConfig]
+        Sums of the micrographs' frames for a depth-dependent search, one entry per
+        micrograph. The particles are also subtracted from these, each where every
+        frame shows it, and the fit uses the blur its motion causes in the
+        micrograph. Empty (default) subtracts from the micrographs alone.
 
     Methods
     -------
@@ -64,6 +72,51 @@ class SignalSubtractManager(BaseModelPICASSO):
     preprocessing_filters: PreprocessingFilters = Field(
         default_factory=PreprocessingFilters
     )
+    depth_sums: list[DepthSumsConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_depth_sums(self) -> Self:
+        """Refuse depth sums whose outputs would overwrite each other.
+
+        Returns
+        -------
+        Self
+            The validated instance.
+
+        Raises
+        ------
+        ValueError
+            If a micrograph or a name of a set of sums is used twice.
+        """
+        micrographs = [Path(entry.micrograph_path) for entry in self.depth_sums]
+        if len(set(micrographs)) < len(micrographs):
+            raise ValueError("depth_sums has two entries for the same micrograph")
+        names = [
+            name
+            for entry in self.depth_sums
+            # a micrograph's planes and groups may share a name: their files differ
+            for name in {entry.planes_name, entry.groups_name}
+            if name is not None
+        ]
+        stems = {path.stem for path in micrographs}
+        stacks = [entry.groups_name for entry in self.depth_sums]
+        repeated = {n for n in names if names.count(n) > 1}
+        repeated |= {n for n in stacks if n is not None and n in stems}
+        if repeated:
+            raise ValueError(
+                "the depth sums' files would overwrite each other in the output "
+                f"directory; give these sums different names: {sorted(repeated)}"
+            )
+        return self
+
+    def _depth_sums_of(self, micrograph_path: Path) -> DepthSumsConfig | None:
+        """The micrograph's entry in ``depth_sums``; None if there are no entries."""
+        for entry in self.depth_sums:
+            if Path(entry.micrograph_path) == micrograph_path:
+                return entry
+        if self.depth_sums:
+            raise ValueError(f"depth_sums has no entry for {micrograph_path}")
+        return None
 
     def _output_directory(self) -> Path:
         if self.output_config.output_directory is None:
@@ -97,7 +150,9 @@ class SignalSubtractManager(BaseModelPICASSO):
 
         Writes ``<micrograph>_subtracted.mrc``, optionally
         ``<micrograph>_subtracted_model.mrc``, and ``<table>_subtracted.csv`` (the
-        table plus ``subtract_*`` columns) to the output directory.
+        table plus ``subtract_*`` columns) to the output directory. A micrograph with
+        an entry in ``depth_sums`` also gets its plane and group sums, subtracted, as
+        ``<name>_subtracted`` with the files they came with.
 
         Parameters
         ----------
@@ -131,6 +186,19 @@ class SignalSubtractManager(BaseModelPICASSO):
             image = torch.from_numpy(np.asarray(mrc.data, dtype=np.float32).copy())
             voxel_size = mrc.voxel_size.copy()
 
+        depth_config = self._depth_sums_of(micrograph_path)
+        depth_files = None
+        depth_paths: dict[str, Path] = {}
+        if depth_config is not None:
+            depth_files = DepthSumsFiles.load(
+                depth_config,
+                (int(image.shape[-2]), int(image.shape[-1])),
+                cfg.depth_bin,
+            )
+            depth_paths = depth_files.output_paths(out)
+            for path in depth_paths.values():
+                self._check_writable(path)
+
         result = core_subtract_particles(
             image=image.to(device),
             template=template.to(device),
@@ -144,6 +212,7 @@ class SignalSubtractManager(BaseModelPICASSO):
             ),
             ctf_b_factor=cfg.ctf_b_factor,
             batch_size=self.input_config.batch_size,
+            depth=None if depth_files is None else depth_files.depth,
         )
 
         stem = micrograph_path.stem
@@ -155,9 +224,13 @@ class SignalSubtractManager(BaseModelPICASSO):
             self._check_writable(path)
         for key, data in (("subtracted", result.subtracted), ("model", result.model)):
             if key in paths:
-                with mrcfile.new(paths[key], overwrite=True) as mrc:
-                    mrc.set_data(data.detach().cpu().numpy().astype(np.float32))
-                    mrc.voxel_size = voxel_size
+                write_image(paths[key], data.detach().cpu().numpy(), voxel_size)
+        if depth_files is not None:
+            assert result.plane_models is not None
+            assert result.group_models is not None
+            depth_files.write_subtracted(
+                out, result.plane_models.numpy(), result.group_models.numpy()
+            )
 
         table = particles.copy()
         table["subtract_kept"] = result.keep
@@ -173,6 +246,11 @@ class SignalSubtractManager(BaseModelPICASSO):
             "results_path": str(results_path),
             "micrograph_path": str(micrograph_path),
             **{f"{k}_path": str(v) for k, v in paths.items()},
+            **{
+                f"{k}_path": str(v)
+                for k, v in depth_paths.items()
+                if k in ("planes", "groups")
+            },
         }
 
     def subtract_all(self) -> dict[str, dict[str, Any]]:
@@ -189,6 +267,11 @@ class SignalSubtractManager(BaseModelPICASSO):
         files = get_results_files(
             self.input_config.results_directory, self.input_config.results_pattern
         )
+        if self.depth_sums:  # before anything is computed
+            for path in files:
+                column = pd.read_csv(path, usecols=["micrograph_path"])
+                for micrograph in column["micrograph_path"].unique():
+                    self._depth_sums_of(Path(micrograph))
         summaries = {}
         for path in files:
             summaries[Path(path).name] = self.subtract_results_file(path, template)

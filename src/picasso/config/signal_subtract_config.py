@@ -41,6 +41,9 @@ class SignalSubtractConfig(BaseModelPICASSO):
         the CSV's ``ctf_B_factor`` (the value CTF refinement fitted with).
     write_model : bool
         Also write the subtracted model image.
+    depth_bin : float
+        With ``depth_sums``: particles are binned by absolute defocus this finely
+        (Angstroms), and each bin moves with its particles' mean defocus.
     """
 
     amplitude_mode: str = "joint"
@@ -50,6 +53,7 @@ class SignalSubtractConfig(BaseModelPICASSO):
     footprint_outer_radius: float | None = Field(default=None, gt=0.0)
     ctf_b_factor: float | None = None
     write_model: bool = True
+    depth_bin: float = Field(default=100.0, gt=0.0)
 
     @model_validator(mode="after")
     def validate_options(self) -> Self:

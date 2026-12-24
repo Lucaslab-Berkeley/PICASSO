@@ -46,6 +46,18 @@ signal_subtract_config:
   ctf_b_factor: null
   # Also write the subtracted model image.
   write_model: true
+  # With depth_sums: width (A) of the bins of defocus whose particles move together.
+  depth_bin: 100.0
+
+# (optional) Also subtract the particles from RIPPLE's depth-corrected plane sums and
+# grouped frame sums, each where every frame shows it (see README.md). One entry per
+# micrograph; every results table then needs one.
+depth_sums: []
+# depth_sums:
+#   - micrograph_path: "/path/to/movie_1.mrc"   # as in the results table
+#     depth_motion_path: "/path/to/movie_1_depth_motion.json"
+#     planes_path: "/path/to/movie_1_depth_planes.csv"   # and/or groups_path
+#     groups_path: "/path/to/movie_1_groups.mrc"
 
 # Whitening / bandpass for the amplitude fit (Leopard-EM PreprocessingFilters,
 # as for CTF refinement).
