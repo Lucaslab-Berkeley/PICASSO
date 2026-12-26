@@ -24,6 +24,7 @@ from picasso.core.core_signal_subtract import (
     place_models,
     render_particle_models,
     soft_disc,
+    whitening_filter,
 )
 
 BOX = 32
@@ -183,6 +184,21 @@ class TestRender:
         assert torch.allclose(plain, identity, atol=1e-4 * float(plain.abs().max()))
 
 
+class TestWhiteningFilter:
+    """The whitening filter of a micrograph's rfft."""
+
+    def test_accepts_non_contiguous_rfft(self):
+        # A GPU rfftn returns its result in column order; imitate that on the CPU.
+        image = torch.randn(64, 64, generator=torch.Generator().manual_seed(0))
+        rfft = torch.fft.rfftn(image, dim=(-2, -1))
+        column_order = rfft.mT.contiguous().mT
+        assert not column_order.is_contiguous()
+        filters = PreprocessingFilters()
+        expected = whitening_filter(filters, rfft, rfft.shape[-2:])
+        result = whitening_filter(filters, column_order, rfft.shape[-2:])
+        assert torch.equal(result, expected)
+
+
 class TestCoreSubtract:
     """One micrograph end to end."""
 
@@ -209,6 +225,16 @@ class TestCoreSubtract:
         # each particle's own signal is gone to the noise level (re-whitened image)
         assert np.all(np.abs(result.signal_after) < 4)
         assert result.summary["n_negative_amplitudes"] == 0
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_gpu_matches_cpu(self):
+        truth = np.array([1.0, 1.5, 0.8])
+        image, template, table = _synthetic(truth, self.centres, self.angles)
+        cpu = self._run(image, template, table)
+        gpu = self._run(image.cuda(), template.cuda(), table)
+        np.testing.assert_allclose(gpu.amplitudes, cpu.amplitudes, rtol=1e-3)
+        difference = (gpu.subtracted.cpu() - cpu.subtracted.cpu()).abs().max()
+        assert float(difference) < 1e-3 * float(image.std())
 
     def test_duplicate_row_is_dropped(self):
         truth = np.array([1.0, 1.5, 0.8])

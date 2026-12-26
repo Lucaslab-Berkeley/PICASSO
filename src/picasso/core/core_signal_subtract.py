@@ -441,6 +441,9 @@ def whitening_filter(
     output_shape: tuple[int, int],
 ) -> torch.Tensor:
     """Leopard-EM's combined (whitening x bandpass) filter, without dropout."""
+    # A GPU rfftn can return its result in column order, which torch-fourier-filter
+    # 0.6 cannot flatten.
+    image_rfft = image_rfft.contiguous()
     try:
         filt: torch.Tensor = preprocessing_filters.get_combined_filter(
             ref_img_rfft=image_rfft,
