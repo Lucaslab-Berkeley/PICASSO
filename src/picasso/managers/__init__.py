@@ -5,10 +5,12 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .ctf_estimate_manager import CTFEstimateManager
     from .ctf_refine_manager import CTFRefineManager
+    from .signal_subtract_manager import SignalSubtractManager
 
 __all__ = [
     "CTFEstimateManager",
     "CTFRefineManager",
+    "SignalSubtractManager",
 ]
 
 
@@ -27,4 +29,8 @@ def __getattr__(name: str) -> Any:
         from .ctf_refine_manager import CTFRefineManager
 
         return CTFRefineManager
+    if name == "SignalSubtractManager":
+        from .signal_subtract_manager import SignalSubtractManager
+
+        return SignalSubtractManager
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

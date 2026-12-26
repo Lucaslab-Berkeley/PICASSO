@@ -1,0 +1,62 @@
+# Example configuration for subtracting fitted particles from micrographs.
+#
+# Typical input: the *_ctf-refine.csv tables written by CTF refinement (refined
+# particle poses plus the refined defocus, astigmatism, magnification matrix and
+# Zernike aberrations) and the template that was refined against. Every table
+# must hold the particles of one micrograph.
+
+input_config:
+  # Template volume used to render the particles (required); same pixel size as
+  # the micrographs.
+  template_path: "/path/to/template.mrc"
+  # Template box size as [height, width] in pixels (required); must match the
+  # template volume.
+  template_box_size: [512, 512]
+  # Directory holding the results tables (required).
+  results_directory: "/path/to/ctf_refine_output"
+  # Pattern of the tables to process (optional, default "*_results.csv").
+  results_pattern: "*_ctf-refine.csv"
+  # Particles rendered per chunk (optional, default 32).
+  batch_size: 32
+
+output_config:
+  # Where <micrograph>_subtracted.mrc, <micrograph>_subtracted_model.mrc,
+  # <table>_subtracted.csv and signal_subtract_summary.json are written (required).
+  output_directory: "/path/to/subtracted"
+  allow_file_overwrite: true
+
+computational_config:
+  # One device: a GPU id, "cuda:0", or "cpu".
+  gpu_ids: 0
+
+signal_subtract_config:
+  # "joint": one amplitude per particle, fitted jointly so overlapping particles
+  # share their overlap (default). "global": one amplitude per micrograph.
+  amplitude_mode: "joint"
+  # Drop particles within this many pixels of a higher-scoring one (duplicate
+  # picks); null keeps every particle.
+  deduplicate_radius: 10.0
+  # Column ranking particles for deduplication (falls back to scaled_mip, mip).
+  score_column: "refined_scaled_mip"
+  # Soft circular footprint in pixels: full subtraction inside the inner radius,
+  # cosine taper to zero at the outer radius. null = 0.375 and 0.46 of the box.
+  footprint_inner_radius: null
+  footprint_outer_radius: null
+  # CTF B-factor (A^2) for the models; null uses the tables' ctf_B_factor.
+  ctf_b_factor: null
+  # Also write the subtracted model image.
+  write_model: true
+
+# Whitening / bandpass for the amplitude fit (Leopard-EM PreprocessingFilters,
+# as for CTF refinement).
+preprocessing_filters:
+  whitening_filter:
+    enabled: true
+    do_power_spectrum: true
+    max_freq: 1.0
+    num_freq_bins: null
+  bandpass_filter:
+    enabled: false
+    falloff: null
+    high_freq_cutoff: null
+    low_freq_cutoff: null
