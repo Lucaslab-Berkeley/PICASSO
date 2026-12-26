@@ -54,6 +54,73 @@ its own pose, in units of the whitened image's standard deviation. "After" uses
 the subtracted micrograph re-whitened by its own power spectrum, as a later search
 would whiten it. After a good subtraction it is about zero.
 
+## Sums for a depth-dependent search
+
+A specimen that tilts under the beam moves its particles by an amount that depends on
+their depth. RIPPLE measures that motion (`estimate_depth_motion`), and its resum program
+writes sums a search can use it with: one per defocus plane, each with the frames moved
+back for that depth, and the ordinary dose-weighted sum split into groups of frames.
+
+Subtracting a particle at its mean position is not enough there. The planes of other
+depths move the frames differently, so the particle reappears in them. With `depth_sums`
+set, each particle is subtracted where every frame shows it. In frame `f`, a particle at
+defocus `z` is at `p + u_f(z)`. With `M(k)` its model and `a_f(k)` the frame's share of
+the sum, it is subtracted as:
+
+| sum | particle |
+|---|---|
+| ordinary sum | `M(k) sum_f a_f(k) exp(-2 pi i k.u_f(z))` |
+| group `g` of frames | `M(k) sum_{f in g} a_f(k) exp(-2 pi i k.u_f(z))` |
+| plane at defocus `d` | `M(k) sum_f a_f(k) exp(2 pi i k.(u_f(d) - u_f(z)))` |
+
+The displacements are the ones RIPPLE made the planes with: its splines at each summed
+frame's mid exposure, centred under the frames' shares of the 10-3.5 Å band.
+
+**Amplitudes** are fitted once, on the ordinary sum, with the motion's blur in the model
+(first row), and the same amplitudes are used for every plane and group. A fit without
+the blur gives amplitudes that are too small, the more so the further a particle is from
+the depth that moves least.
+
+One entry per micrograph (every results table needs one):
+
+```yaml
+depth_sums:
+  - micrograph_path: /path/to/movie_1.mrc             # as in the results table
+    depth_motion_path: /path/to/movie_1_depth_motion.json
+    planes_path: /path/to/movie_1_depth_planes.csv    # planes_path, groups_path or both
+    groups_path: /path/to/movie_1_groups.mrc
+```
+
+| input, next to each other | output, in `output_directory` |
+|---|---|
+| `<name>_planes.csv`, `<name>_dz+0200.mrc`, ... | `<name>_subtracted_planes.csv`, `<name>_subtracted_dz+0200.mrc`, ... |
+| `<name>.mrc` (the group stack), `<name>_groups.csv` | `<name>_subtracted.mrc`, `<name>_subtracted_groups.csv` |
+| `<name>_shares.csv` | `<name>_subtracted_shares.csv` (a copy) |
+
+The tables keep their columns; only the file names in `_planes.csv` change. A search
+reads the subtracted sums exactly as it reads the originals. The subtracted groups add up
+to `<micrograph>_subtracted.mrc`, which here has the blurred models subtracted. Names must
+differ between micrographs, since all outputs go to one directory. Without `depth_sums`
+nothing changes.
+
+The program stops if the files do not belong together: frames outside the exposure the
+motion was fitted on, planes whose recorded `largest_displacement` it cannot reproduce,
+groups that are not whole frames, or two different tables of shares.
+
+What to know before using it:
+
+- The table's micrograph must be the ordinary sum of the same frames with the same
+  weights, and its particles need their own defocus, on the same absolute scale as in
+  the depth motion estimate.
+- `a_f(k)` is the frame's share of the particle's signal if the frame weights match the
+  radiation damage. If they do not, single groups are over- or under-subtracted a little.
+- Particles are binned by defocus (`depth_bin`, default 100 Å), and each bin moves with
+  its particles' mean defocus. Smaller bins take longer.
+- The change of the template's size with exposure, which RIPPLE can also fit, is not
+  applied to the subtracted models.
+- RIPPLE moves whole frames, so in a plane the image wraps around within
+  `largest_displacement` of its edges. The models do not.
+
 ## Choices
 
 - **`ctf_b_factor`.** The default (`null`) uses the tables' `ctf_B_factor`, the

@@ -23,6 +23,12 @@ claiming it. The scaled models are subtracted in raw image units.
 Whitening is the same filter matched filtering uses, so after subtraction each
 particle's matched-filter signal at its own pose drops to about zero, while
 whatever the models do not describe (other particles, the solvent, noise) stays.
+
+If the particles moved by an amount that depends on their depth
+(:mod:`picasso.core.core_depth_sums`), each model is first given the blur the motion
+causes in the micrograph. The same amplitudes then scale the particles' models in
+sums of the same frames made for a depth-dependent search: one per defocus plane, or
+one per group of frames.
 """
 
 import json
@@ -40,6 +46,8 @@ from torch_fourier_slice import extract_central_slices_rfft_3d, transform_slice_
 
 if TYPE_CHECKING:
     from leopard_em.pydantic_models.config import PreprocessingFilters
+
+    from picasso.core.core_depth_sums import DepthSums
 
 EULER_ANGLE_FMT = "ZYZ"  # Leopard-EM's convention
 
@@ -94,6 +102,11 @@ class SubtractionResult:
         re-whitened by its own power spectrum.
     summary : dict[str, Any]
         Scalar summary of the fit.
+    plane_models : torch.Tensor | None
+        (P, H, W) the fitted particles as each defocus plane's sum shows them, on the
+        CPU; None without depth sums.
+    group_models : torch.Tensor | None
+        (G, H, W) the same for each group of frames.
     """
 
     subtracted: torch.Tensor
@@ -104,6 +117,8 @@ class SubtractionResult:
     signal_before: np.ndarray
     signal_after: np.ndarray
     summary: dict[str, Any] = field(default_factory=dict)
+    plane_models: torch.Tensor | None = None
+    group_models: torch.Tensor | None = None
 
 
 # ----------------------------------------------------------------------------
@@ -494,6 +509,19 @@ def _box_slices(
     )
 
 
+def _add_models(
+    image: torch.Tensor,
+    models: torch.Tensor,
+    centres: np.ndarray,
+    amplitudes: np.ndarray,
+) -> None:
+    """Add ``amplitudes[j] * models[j]`` to ``image`` at ``centres[j]``, in place."""
+    for j, centre in enumerate(centres):
+        sl = _box_slices(centre, _hw(models), _hw(image))
+        if sl is not None:
+            image[sl[0], sl[1]] += float(amplitudes[j]) * models[j][sl[2], sl[3]]
+
+
 def place_models(
     models: torch.Tensor,
     centres: np.ndarray,
@@ -502,11 +530,95 @@ def place_models(
 ) -> torch.Tensor:
     """Sum of ``amplitudes[j] * models[j]`` placed at ``centres[j]``."""
     image = torch.zeros(image_shape, device=models.device, dtype=models.dtype)
-    for j, centre in enumerate(centres):
-        sl = _box_slices(centre, _hw(models), image_shape)
-        if sl is not None:
-            image[sl[0], sl[1]] += float(amplitudes[j]) * models[j][sl[2], sl[3]]
+    _add_models(image, models, centres, amplitudes)
     return image
+
+
+def blur_models(
+    padded: torch.Tensor, defocus: np.ndarray, depth: "DepthSums", batch_size: int = 32
+) -> torch.Tensor:
+    """Models as the ordinary sum shows them, blurred by the motion at their depth.
+
+    Parameters
+    ----------
+    padded : torch.Tensor
+        (N, h, w) models from :func:`pad_centred`: a moved model must stay in its box.
+    defocus : np.ndarray
+        (N,) absolute defocus of each particle, Angstroms.
+    depth : DepthSums
+        The motion and the frames' shares of the sum.
+    batch_size : int
+        Particles per chunk.
+
+    Returns
+    -------
+    torch.Tensor
+        (N, h, w) blurred models.
+    """
+    label, depths = depth.bin_particles(defocus)
+    out = torch.empty_like(padded)
+    for b, z in enumerate(depths):
+        factor = depth.sum_factors(np.array([z]), _hw(padded), padded.device)
+        rows = np.nonzero(label == b)[0]
+        for start in range(0, len(rows), batch_size):
+            chunk = rows[start : start + batch_size]
+            spectrum = torch.fft.rfftn(padded[chunk], dim=(-2, -1)) * factor
+            out[chunk] = torch.fft.irfftn(spectrum, s=_hw(padded), dim=(-2, -1))
+    return out
+
+
+def place_in_depth_sums(
+    models: torch.Tensor,
+    centres: np.ndarray,
+    amplitudes: np.ndarray,
+    defocus: np.ndarray,
+    depth: "DepthSums",
+    image_shape: tuple[int, int],
+    batch_size: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The scaled particles as each defocus plane's and frame group's sum shows them.
+
+    Parameters
+    ----------
+    models : torch.Tensor
+        (N, h, w) footprint-masked models, without motion.
+    centres : np.ndarray
+        (N, 2) integer centres in the ordinary sum.
+    amplitudes : np.ndarray
+        (N,) amplitudes, the same in every sum.
+    defocus : np.ndarray
+        (N,) absolute defocus of each particle, Angstroms.
+    depth : DepthSums
+        The motion, the frames' shares and the sums.
+    image_shape : tuple[int, int]
+        Shape of each sum.
+    batch_size : int
+        Particles per chunk.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        (P, H, W) planes and (G, H, W) groups, on the CPU.
+    """
+    n_planes = len(depth.plane_defocus)
+    out = torch.zeros((n_planes + depth.n_groups, *image_shape), dtype=models.dtype)
+    label, depths = depth.bin_particles(defocus)
+    box: tuple[int, int] = _hw(pad_centred(models[:1]))
+    for b, z in enumerate(depths):
+        factors = torch.cat(
+            [
+                depth.plane_factors(float(z), box, models.device),
+                depth.group_factors(float(z), box, models.device),
+            ]
+        )
+        rows = np.nonzero(label == b)[0]
+        for start in range(0, len(rows), batch_size):
+            chunk = rows[start : start + batch_size]
+            spectrum = torch.fft.rfftn(pad_centred(models[chunk]), dim=(-2, -1))
+            for image, factor in zip(out, factors, strict=True):
+                moved = torch.fft.irfftn(spectrum * factor, s=box, dim=(-2, -1))
+                _add_models(image, moved.cpu(), centres[chunk], amplitudes[chunk])
+    return out[:n_planes], out[n_planes:]
 
 
 def _overlap_product(
@@ -651,6 +763,7 @@ def core_subtract_particles(
     footprint_radii: tuple[float, float] | None = None,
     ctf_b_factor: float | None = None,
     batch_size: int = 32,
+    depth: "DepthSums | None" = None,
 ) -> SubtractionResult:
     """Fit and subtract the particles of one micrograph.
 
@@ -677,6 +790,10 @@ def core_subtract_particles(
         CTF B-factor override; None uses the table's ``ctf_B_factor``.
     batch_size : int
         Particles rendered per chunk.
+    depth : DepthSums | None
+        Depth-dependent motion of the micrograph's frames. The models then carry the
+        blur it causes in the micrograph, and the result holds the particles' models
+        for each plane and group sum. None (default) leaves the models as they are.
 
     Returns
     -------
@@ -717,6 +834,9 @@ def core_subtract_particles(
     )
 
     padded = pad_centred(models)
+    defocus = ((defocus_u + defocus_v) / 2).double().numpy()
+    if depth is not None:
+        padded = blur_models(padded, defocus, depth, batch_size)
     pad_rfft_shape = (padded.shape[-2], padded.shape[-1] // 2 + 1)
     image_rfft = torch.fft.rfftn(image - image.mean(), dim=(-2, -1))
     image_rfft[0, 0] = 0
@@ -730,7 +850,9 @@ def core_subtract_particles(
     whitened_models = apply_filter(padded, box_filter)
 
     fit = fit_amplitudes(whitened_image, whitened_models, centres, amplitude_mode)
-    model_image = place_models(models, centres, fit.amplitudes, image_shape)
+    model_image = place_models(
+        models if depth is None else padded, centres, fit.amplitudes, image_shape
+    )
     subtracted = image - model_image
 
     signal_before = matched_signal(whitened_image, whitened_models, centres)
@@ -744,6 +866,12 @@ def core_subtract_particles(
         apply_filter(padded, sub_box),
         centres,
     )
+
+    plane_models = group_models = None
+    if depth is not None:
+        plane_models, group_models = place_in_depth_sums(
+            models, centres, fit.amplitudes, defocus, depth, image_shape, batch_size
+        )
 
     def scatter(values: np.ndarray) -> np.ndarray:
         out = np.full(n, np.nan)
@@ -782,4 +910,6 @@ def core_subtract_particles(
         signal_before=scatter(signal_before),
         signal_after=scatter(signal_after),
         summary=summary,
+        plane_models=plane_models,
+        group_models=group_models,
     )
